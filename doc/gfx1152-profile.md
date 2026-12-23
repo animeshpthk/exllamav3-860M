@@ -84,3 +84,17 @@ q8_0 KV, TuneD gpu-first, 27G guard and 5 reps with 95% CI, while the exl3
 numbers are FP16 KV, single runs, no TuneD profile. Decode has no draft model
 in the exl3 arm (TabbyAPI logs with the draft show 23.5 T/s). Both measured
 near depth 0; exl3 at depth is not measured yet.
+
+## Prefill at 16K depth
+
+PP 2048 measured after a 16K-token warm prefix (tools/profile_igpu.py depth arg),
+interleaved A/B:
+
+| arm | run 1 | run 2 |
+|---|---:|---:|
+| old | 311.9 | 294.2 |
+| new | 376.4 | 352.9 |
+
++20.3 % mean for the WMMA routing, same as at depth 0. Against the llama.cpp
+fork's 16K row (307.9 +- 5.0 T/s, q8_0 KV) the new build is ~18 % ahead with
+FP16 KV. Two runs per arm, no TuneD profile: exploratory.
