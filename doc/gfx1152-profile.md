@@ -98,3 +98,25 @@ interleaved A/B:
 +20.3 % mean for the WMMA routing, same as at depth 0. Against the llama.cpp
 fork's 16K row (307.9 +- 5.0 T/s, q8_0 KV) the new build is ~18 % ahead with
 FP16 KV. Two runs per arm, no TuneD profile: exploratory.
+
+## Decode profile (PP 32, TG 64, kernel trace)
+
+From the first exl3 GEMV to the end of the trace: 456,428 dispatches for 64
+generated tokens, i.e. ~7,100 kernel launches per token, with the GPU busy
+only ~29 % of the window (8.94 s of kernel time).
+
+| bucket | share of kernel time |
+|---|---:|
+| exl3 custom kernels | 85.4 % |
+| torch native | 12.8 % |
+| hipBLAS | 1.7 % |
+
+Top kernels: `_gr_dots_split_h_kernel` 7.6 %, `_gr_gate_4stream_kernel` 4.7 %,
+`igemm_had_rdna_kernel<64,2,4,false,true>` 4.3 %, `exl3_gemv_dot_kernel<8,false,2,4>`
+4.2 %, `exl3_wmma_gemm_kernel_ks1<half,...>` 4.0 %,
+`exl3_wmma_gemm_kernel<float,...>` 4.0 %, `gr_finalize_decode_kernel` 3.1 %,
+`gr_dots_decode_kernel` 2.9 %, then 25k-call torch elementwise/index_copy
+glue.
+
+Decode is launch-bound, not FLOP-bound: the fix direction is fewer launches
+(EXL3_GRAPHS, fused MoE, fewer torch glue ops), not faster single kernels.
