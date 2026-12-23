@@ -61,7 +61,7 @@ static int wmma_arch_bit(int device)
     char* colon = strchr(arch, ':');
     if (colon) *colon = 0;
     int bit = 0;
-    if (!strcmp(arch, "gfx1151")) bit = EXL3_WMMA_ARCH_GFX1151;
+    if (!strcmp(arch, "gfx1151") || !strcmp(arch, "gfx1152")) bit = EXL3_WMMA_ARCH_GFX1151;
     else if (!strcmp(arch, "gfx1100") || !strcmp(arch, "gfx1101")) bit = EXL3_WMMA_ARCH_GFX1100;
     cache[device] = bit;
     known[device] = true;

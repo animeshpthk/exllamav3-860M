@@ -34,7 +34,7 @@
 // wmma_gemm_table.cuh and with wmma_gemm_arch_bit() in wmma_gemm.cu.
 #define EXL3_WMMA_ARCH_GFX1151 1
 #define EXL3_WMMA_ARCH_GFX1100 2
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1152__)
     #define EXL3_WMMA_DEV_ARCH EXL3_WMMA_ARCH_GFX1151
 #elif defined(__gfx1100__) || defined(__gfx1101__)
     #define EXL3_WMMA_DEV_ARCH EXL3_WMMA_ARCH_GFX1100
