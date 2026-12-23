@@ -71,3 +71,16 @@ Interleaved A/B, 2 pairs, same binary pair (old = pre-patch .so, new = patched):
 
 Prefill +21 % mean (+28.5 % / +13.6 % per pair), decode within noise.
 Single-run clock variance is +-5 %, so these are exploratory, not a gate.
+
+## vs llama.cpp fork (igpu-20261217 table, Qwen4-35B-A3B UD-IQ4_XS)
+
+| metric (d0) | exl3 pre-patch | exl3 post-patch (median of 10, range) | llama.cpp fork HIP |
+|---|---:|---:|---:|
+| prefill pp2048 | ~345 T/s | 416 (363-434) | 405.8 +- 2.6 |
+| decode tg128 | ~11.7 T/s | ~12.0 | 23.74 +- 0.84 |
+
+Not apples-to-apples: IQ4_XS (~4.25 bpw) vs EXL3 3.5 bpw; llama.cpp rows use
+q8_0 KV, TuneD gpu-first, 27G guard and 5 reps with 95% CI, while the exl3
+numbers are FP16 KV, single runs, no TuneD profile. Decode has no draft model
+in the exl3 arm (TabbyAPI logs with the draft show 23.5 T/s). Both measured
+near depth 0; exl3 at depth is not measured yet.
