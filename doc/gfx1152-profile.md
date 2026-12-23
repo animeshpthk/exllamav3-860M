@@ -53,3 +53,21 @@ dispatches, 14.58 s kernel time over a 28.26 s span:
    negligible NN call. Real but not a main contributor in this model.
 4. **Launch-bound**: 170k dispatches, ~48 % of the span is gaps. `EXL3_GRAPHS`
    defaults to 0 on ROCm.
+
+## gfx1152 WMMA table routing (commit 6d80dea2)
+
+`hgemm` calls in the PP 2048 / TG 128 workload: 1039 routed to the WMMA
+kernel, 118 left on hipBLAS (mostly n = 1 fp32-output GEMV shapes, e.g.
+m = 1792 n = 1 k = 2048).
+
+Interleaved A/B, 2 pairs, same binary pair (old = pre-patch .so, new = patched):
+
+| arm | prefill T/s | decode T/s |
+|---|---:|---:|
+| old | 339.9 | 11.5 |
+| new | 436.8 | 12.0 |
+| old | 351.1 | 11.9 |
+| new | 398.9 | 11.7 |
+
+Prefill +21 % mean (+28.5 % / +13.6 % per pair), decode within noise.
+Single-run clock variance is +-5 %, so these are exploratory, not a gate.
