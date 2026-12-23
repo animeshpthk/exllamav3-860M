@@ -670,6 +670,25 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             for group in (self.gates, self.ups, self.downs)
         )
 
+        # Mixed-K experts (EXL3-KFC style recipes): group experts by (K, mcg, mul1) per projection
+        # so a grouped fused tier can launch once per group with that group's bitrate. Gated by
+        # EXL3_MIXED_K until the forward wiring is enabled; the groups partition every expert.
+        self.mixed_k_groups = None
+        if self.is_quantized and not uniform_k and os.environ.get("EXL3_MIXED_K", "0") != "0":
+            self.mixed_k_groups = {}
+            for name, linears in (("gates", self.gates), ("ups", self.ups), ("downs", self.downs)):
+                if not linears:
+                    continue
+                groups = {}
+                for i, l in enumerate(linears):
+                    groups.setdefault((l.inner.K, l.inner.mcg, l.inner.mul1), []).append(i)
+                assert sum(len(g) for g in groups.values()) == len(linears)
+                self.mixed_k_groups[name] = groups
+            if os.environ.get("EXL3_MIXED_K_DEBUG", "0") != "0":
+                print(f" -- mixed-K groups for {self.key}: " + ", ".join(
+                    f"{name}: " + " ".join(f"K={k[0]}({len(g)})" for k, g in groups.items())
+                    for name, groups in self.mixed_k_groups.items()))
+
         # The quantized fast paths (mgemm/BC/fused kernels) don't yet support per-expert biases,
         # activations other than silu/gelu (or gateless relu2/clamped_relu2), or trimmed (padded) down
         # projections; configurations with any of those run every batch size through the dense
@@ -716,6 +735,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 cbs[0] == cbs[1] == cbs[2] and cbs[0] in ((True, False), (False, True)) and
                 self.support_quant_paths
             )
+
+        # Per-group MultiLinears for the mixed-K fused tier: one bundle per bitrate group, each
+        # holding that group's expert pointer tables. The forward wiring is the next step; this
+        # only builds and validates the groups.
+        self.multi_groups = None
+        if self.mixed_k_groups is not None and not self.config.infer_params.no_reconstruct:
+            self.multi_groups = {}
+            for name, linears in (("gates", self.gates), ("ups", self.ups), ("downs", self.downs)):
+                if not linears:
+                    continue
+                self.multi_groups[name] = {
+                    key: MultiLinear(self.device, [linears[i] for i in idx], allow_bias = True)
+                    for key, idx in self.mixed_k_groups[name].items()
+                }
 
         # Temp buffers for graph, dq and fused-bsz1 paths
         numex = self.num_experts_per_tok
