@@ -9,11 +9,15 @@ beyond the prefill itself, and the content of the prompt is irrelevant.
 Usage:
     python tools/profile_igpu.py [model_dir] [pp] [tg]
 """
-import sys, time
+import os, sys, time
 
 sys.path.append('/var/home/fine/AI-slop/exllamav3/exllamav3')
 import torch
 from exllamav3 import Config, Model, Cache, Tokenizer, Generator, Job
+from exllamav3.cache.quant import CacheLayer_quant
+
+# EXL3_CACHE_BITS=8 (or 6, 4) runs the KV cache quantized instead of FP16
+CACHE_BITS = int(os.environ.get("EXL3_CACHE_BITS", "0"))
 
 MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else '/var/home/fine/AI-slop/exllamav3/models/Qwen4-35B-A3B-EXL3-KFC-3.50bpw'
 PP = int(sys.argv[2]) if len(sys.argv) > 2 else 2048
@@ -24,7 +28,9 @@ SEQ = max(2048, ((DEPTH + PP + TG + 64 + 255) // 256) * 256)
 config = Config.from_directory(MODEL_DIR)
 config.max_seq_len = SEQ
 model = Model.from_config(config)
-cache = Cache(model, max_num_tokens = SEQ)
+cache = Cache(model, max_num_tokens = SEQ, **(
+    dict(layer_type = CacheLayer_quant, k_bits = CACHE_BITS, v_bits = CACHE_BITS)
+    if CACHE_BITS else {}))
 model.load(progressbar = False)
 tok = Tokenizer.from_config(config)
 gen = Generator(model = model, cache = cache, tokenizer = tok)

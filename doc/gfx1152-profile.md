@@ -143,3 +143,29 @@ End-to-end A/B, previous routing build vs tuned-table build, interleaved:
 Neutral within the +-5% clock noise: the routing patch was the win, per-shape
 config retuning adds nothing measurable on this workload. The table is kept
 because it is the gfx1152-specific data and is not a regression.
+
+## Knob sweep and launch scoping
+
+Interleaved pairs unless noted; all within the +-5% clock noise band.
+
+| knob | arm A | arm B | verdict |
+|---|---|---|---|
+| `EXL3_ROCM_MOE_INT8=1` (default 0 on gfx11) | 403.8/445.5 T/s | 447.9/428.5 T/s | +3% mean prefill, decode flat: noise, keep default |
+| `EXL3_RDNA_OCC_MAX=2` (default 1) | 426.6/433.6 T/s | 455.6/438.7 T/s | +4% mean prefill, decode flat, no deadlock on these shapes; default stays 1 (deadlock guard) |
+| KV cache 8-bit (default FP16), 16K depth | 225.5/246.9 T/s prefill, 10.9/10.7 decode | 203.5/257.5 prefill, 10.0/10.6 decode | no win: dequant offsets the bandwidth saving |
+
+Launch scoping for decode (PP 32 TG 64 trace, ~7158 launches/token):
+
+| family | per token |
+|---|---:|
+| `exl3_gemv*` | 2571 |
+| torch glue (`at::native`) | 2277 |
+| `__amd_rocclr_copyBuffer` (HIP copies) | 1154 |
+| `gr_*` routing | 170 |
+| `exl3_gemm*` | 65 |
+| hadamard | 42 |
+| `igemm_had*` | 38 |
+
+The two dominant sources are per-expert GEMVs and glue/copies from the dense
+MoE path, i.e. the mixed-K problem again in launch form: a per-expert-K fused
+kernel (option B) is the only change that removes both at once.
