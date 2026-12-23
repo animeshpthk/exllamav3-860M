@@ -674,6 +674,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # so a grouped fused tier can launch once per group with that group's bitrate. Gated by
         # EXL3_MIXED_K until the forward wiring is enabled; the groups partition every expert.
         self.mixed_k_groups = None
+        self.mixed_k_pairs = None
+        self.mixed_k_pair_id = None
+        self.mixed_k_perm = None
         if self.is_quantized and not uniform_k and os.environ.get("EXL3_MIXED_K", "0") != "0":
             self.mixed_k_groups = {}
             for name, linears in (("gates", self.gates), ("ups", self.ups), ("downs", self.downs)):
@@ -684,6 +687,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     groups.setdefault((l.inner.K, l.inner.mcg, l.inner.mul1), []).append(i)
                 assert sum(len(g) for g in groups.values()) == len(linears)
                 self.mixed_k_groups[name] = groups
+            # Joint (gate/up, down) groups: one fused launch holds one K per projection
+            gu_of = {i: k for k, idx in self.mixed_k_groups["ups"].items() for i in idx}
+            d_of = {i: k for k, idx in self.mixed_k_groups["downs"].items() for i in idx}
+            pairs = {}
+            for i in range(len(self.downs)):
+                pairs.setdefault((gu_of[i], d_of[i]), []).append(i)
+            self.mixed_k_pairs = [(k, ex) for k, ex in pairs.items()]
+            pid = torch.full((len(self.downs),), len(self.mixed_k_pairs), dtype = torch.long, device = self.device)
+            for g, (_, ex) in enumerate(self.mixed_k_pairs):
+                pid[torch.tensor(ex, device = self.device)] = g
+            self.mixed_k_pair_id = pid
+            # Experts in launch order: group-major, ascending expert id inside a group
+            self.mixed_k_perm = torch.tensor([e for _, ex in self.mixed_k_pairs for e in ex],
+                                             dtype = torch.long, device = self.device)
             if os.environ.get("EXL3_MIXED_K_DEBUG", "0") != "0":
                 print(f" -- mixed-K groups for {self.key}: " + ", ".join(
                     f"{name}: " + " ".join(f"K={k[0]}({len(g)})" for k, g in groups.items())
@@ -736,19 +753,18 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 self.support_quant_paths
             )
 
-        # Per-group MultiLinears for the mixed-K fused tier: one bundle per bitrate group, each
-        # holding that group's expert pointer tables. The forward wiring is the next step; this
-        # only builds and validates the groups.
-        self.multi_groups = None
-        if self.mixed_k_groups is not None and not self.config.infer_params.no_reconstruct:
-            self.multi_groups = {}
-            for name, linears in (("gates", self.gates), ("ups", self.ups), ("downs", self.downs)):
-                if not linears:
-                    continue
-                self.multi_groups[name] = {
-                    key: MultiLinear(self.device, [linears[i] for i in idx], allow_bias = True)
-                    for key, idx in self.mixed_k_groups[name].items()
-                }
+        # Per-pair MultiLinears for the mixed-K fused tier: one (gate, up, down) bundle per
+        # (gate/up, down) bitrate pair, holding only that pair's experts in ascending id order
+        # (the order of the group-major row sort). The table length is the pair's expert count.
+        self.multi_pairs = None
+        if self.mixed_k_pairs is not None and not self.config.infer_params.no_reconstruct:
+            self.multi_pairs = []
+            for (kgu, kd), ex in self.mixed_k_pairs:
+                self.multi_pairs.append((
+                    MultiLinear(self.device, [self.gates[i] for i in ex], allow_bias = True) if self.gated else None,
+                    MultiLinear(self.device, [self.ups[i] for i in ex], allow_bias = True),
+                    MultiLinear(self.device, [self.downs[i] for i in ex], allow_bias = True),
+                ))
 
         # Temp buffers for graph, dq and fused-bsz1 paths
         numex = self.num_experts_per_tok
@@ -940,6 +956,22 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     temp_intermediate_u = g_tensor_cache.get(device, (C, R, I), torch.half, "moe2_temp_intermediate_u"),
                 )
                 self.f_threshold = min(self.num_experts // self.num_experts_per_tok, 4)
+
+        # Mixed-K prototype: fused-tier buffers shared by the per-group launches. The tiered
+        # prefill plan stays on the dense route for now, so the plain row capacity is used.
+        if self.mixed_k_pairs is not None and not self.config.infer_params.no_reconstruct \
+                and getattr(self, "fused_mode_buffers", None) is None:
+            self.mtile_ok = False
+            self.fused_rows = TEMP_ROWS_FUSED
+            R = self.fused_rows
+            C = ext.exl3_moe_max_concurrency(torch.device(device).index)
+            self.fused_mode_buffers = FusedBuffers(
+                temp_state_g = g_tensor_cache.get(device, (C, R, H), torch.half, "moe2_temp_state_g"),
+                temp_state_u = g_tensor_cache.get(device, (C, R, H), torch.half, "moe2_temp_state_u"),
+                temp_intermediate_g = g_tensor_cache.get(device, (C, R, I), torch.half, "moe2_temp_intermediate_g"),
+                temp_intermediate_u = g_tensor_cache.get(device, (C, R, I), torch.half, "moe2_temp_intermediate_u"),
+            )
+            self.f_threshold = min(self.num_experts // self.num_experts_per_tok, 4)
 
 
     def load_routing(self, **kwargs):
@@ -1650,11 +1682,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     valid = (flat_expert_local >= 0) & (flat_expert_local < E)
                     flat_expert_local = torch.where(valid, flat_expert_local, torch.full_like(flat_expert_local, E))
 
-                # Group once by local expert id (including sentinel for expert-P mode)
-                expert_sorted, order = flat_expert_local.sort()
-                token_sorted = flat_token[order]
-                weight_sorted = flat_weight[order]
-
                 # Count how many assignments per expert from the already-sorted expert ids via
                 # searchsorted (avoids a host sync from bincount and avoids serialized int64 atomics
                 # on the out-of-shard sentinel bucket under TP / CPU expert-split). A token picks
@@ -1665,14 +1692,38 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 pre_gpu_cnt = getattr(self, "_split_prefill_gpu_counts", None)
                 self._split_prefill_gpu_counts = None
                 fused_ok = self.fused_mode_buffers is not None and not experts_lora
+                mixed_ok = (
+                    fused_ok and self.mixed_k_pairs is not None
+                    and self.num_local_experts == self.num_experts
+                    and pre_gpu_cnt is None
+                )
+                # The tiered prefill plan is not wired for groups yet: large batches stay dense
+                if mixed_ok and num_tokens > self.fused_rows:
+                    mixed_ok = False
+                    fused_ok = False
+
+                # Group once by local expert id (including sentinel for expert-P mode). Mixed-K
+                # groups sort group-major so each bitrate group's rows stay contiguous.
+                if mixed_ok:
+                    sort_key = self.mixed_k_pair_id[flat_expert_local] * (E + 1) + flat_expert_local
+                    order = sort_key.argsort()
+                    expert_sorted = flat_expert_local[order]
+                else:
+                    expert_sorted, order = flat_expert_local.sort()
+                token_sorted = flat_token[order]
+                weight_sorted = flat_weight[order]
+
                 if pre_gpu_cnt is not None and len(pre_gpu_cnt) == E + 1:
                     import numpy as np
                     expert_count_list = pre_gpu_cnt
                     cnt = np.asarray(pre_gpu_cnt, dtype = np.int64)
                     expert_count = host_to_device(torch.from_numpy(cnt), y.device)
                 else:
-                    bounds = torch.searchsorted(expert_sorted, _count_bins(y.device, E + 2, expert_sorted.dtype))
-                    expert_count = bounds[1:] - bounds[:-1]
+                    if mixed_ok:
+                        expert_count = torch.bincount(expert_sorted, minlength = E)
+                    else:
+                        bounds = torch.searchsorted(expert_sorted, _count_bins(y.device, E + 2, expert_sorted.dtype))
+                        expert_count = bounds[1:] - bounds[:-1]
                     if fused_ok and num_tokens <= self.fused_rows:
                         expert_count_list = None
                         cnt = None
@@ -1719,11 +1770,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                     inv_order = torch.empty_like(order).scatter_(
                         0, order, torch.arange(A, device = order.device))
                     if expert_count_list is None:
-                        # Row num_ex of expert_count is the sentinel bucket for picks outside this
-                        # module's expert slice (TP shard, CPU split). Its slots are never written,
-                        # so the gather below is restricted to the first num_ex table rows
-                        expert_start = torch.cumsum(expert_count, 0) - expert_count
-                        tables = torch.stack([expert_start, expert_start, (expert_count > 0).long()])
+                        if mixed_ok:
+                            # Slots in group-major launch order: the cumsum over that order is each
+                            # group's base followed by its experts' row counts
+                            cnt_sorted = expert_count[self.mixed_k_perm]
+                            starts_sorted = torch.cumsum(cnt_sorted, 0) - cnt_sorted
+                            base = torch.empty_like(expert_count)
+                            base[self.mixed_k_perm] = starts_sorted
+                            tables = torch.stack([base, base, (expert_count > 0).long()])
+                        else:
+                            # Row num_ex of expert_count is the sentinel bucket for picks outside this
+                            # module's expert slice (TP shard, CPU split). Its slots are never written,
+                            # so the gather below is restricted to the first num_ex table rows
+                            expert_start = torch.cumsum(expert_count, 0) - expert_count
+                            tables = torch.stack([expert_start, expert_start, (expert_count > 0).long()])
                         n_slots = fused_total
                         scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
                     else:
@@ -1830,10 +1890,53 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         fused_scratch, fused_base,
                         count_lo, count_hi, m_tile, order
                     )
+
+                def run_fused_group(g):
+                    # One grouped-MoE launch for one (gate/up, down) bitrate group: the rows are
+                    # the group's slice of the group-major order and every table is group-local
+                    ex = self.mixed_k_pairs[g][1]
+                    exd = torch.tensor(ex, device = y.device, dtype = torch.long)
+                    idx = (self.mixed_k_pair_id[flat_expert_local] == g).nonzero().squeeze(1)
+                    mg, mu, md = self.multi_pairs[g]
+                    mg = mg if mg is not None else mu
+                    # expert_count carries a trailing sentinel bin the kernel expects
+                    ecount = torch.cat((expert_count[exd], expert_count.new_zeros(1)))
+                    if os.environ.get("EXL3_MIXED_K_DEBUG", "0") != "0" and g == 0:
+                        print(f" [mk] g={g} experts={exd.shape[0]} ecount={ecount.shape[0]-1} "
+                              f"gate={mg.ptrs_trellis.shape[0]} up={mu.ptrs_trellis.shape[0]} down={md.ptrs_trellis.shape[0]} "
+                              f"rows={idx.shape[0]} K={mg.K}/{mu.K}/{md.K}", flush=True)
+                    ext.exl3_moe(
+                        y,
+                        final_hidden_states,
+                        ecount,
+                        token_sorted[idx],
+                        weight_sorted[idx],
+                        self.fused_mode_buffers.temp_state_g,
+                        self.fused_mode_buffers.temp_state_u,
+                        self.fused_mode_buffers.temp_intermediate_g,
+                        self.fused_mode_buffers.temp_intermediate_u,
+                        self.activation_fn_idx,
+                        mg.K, mu.K, md.K,
+                        mg.ptrs_trellis, mg.ptrs_suh, mg.ptrs_svh,
+                        mu.ptrs_trellis, mu.ptrs_suh, mu.ptrs_svh,
+                        md.ptrs_trellis, md.ptrs_suh, md.ptrs_svh,
+                        mg.mcg, mg.mul1,
+                        mu.mcg, mu.mul1,
+                        md.mcg, md.mul1,
+                        self.act_limit,
+                        self.act_limit2,
+                        -1,
+                        fused_scratch, tables[0][exd],
+                        1, self.fused_rows, 16, None
+                    )
                 # num_active -1 = unknown (all fused), kernel launches at max concurrency
                 if fused_ok and (expert_count_list is None or fused_total > 0):
                     if expert_count_list is None:
-                        run_fused(-1)
+                        if mixed_ok:
+                            for g in range(len(self.mixed_k_pairs)):
+                                run_fused_group(g)
+                        else:
+                            run_fused(-1)
                     else:
                         cfm = cf[fmask]
                         t1 = int(((cfm > MTILE_T1) & (cfm <= MTILE_T2)).sum())

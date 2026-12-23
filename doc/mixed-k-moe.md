@@ -93,3 +93,30 @@ saved logits (no fp16 reference).
 - How much of the dense-path cost is the GEMVs themselves vs the torch glue?
   A decode trace with the fused path disabled on a uniform-K model would
   bound it.
+
+## Result (prototype, EXL3_MIXED_K=1)
+
+Implemented option A for the all-fused branch (num_tokens <= fused_rows): one
+`exl3_moe` launch per (gate/up, down) bitrate pair with per-pair MultiLinears,
+group-major row order and merged slot tables. Greedy 24-token output is
+identical to the dense path, so the dispatch is numerically correct.
+
+It is slower:
+
+| arm | prefill (PP 2048) | decode (TG 128) |
+|---|---:|---:|
+| dense (EXL3_MIXED_K=0) | 429.4 T/s | 12.2 T/s |
+| grouped (EXL3_MIXED_K=1) | 331.8 T/s | 6.2 T/s |
+
+(replayed with EXL3_MOE_FUSED_ROWS=2048 so the prefill batch is eligible;
+decode ran at the default row cap.)
+
+Why: ~10 pair groups per layer, each with per-layer bookkeeping
+(`nonzero` host syncs, pointer-table gathers, count slicing) and its own
+launch at max concurrency; per-group row counts are too small for the
+grouped kernel to be efficient, and the existing batched-recon dense tier
+already exploits the same expert-sorted rows well.
+
+Conclusion: per-group launches are not the right mechanism. The remaining
+engine option is per-expert K inside one launch (option B), or requantizing
+to a uniform-K model (option C) for the existing fused path.
