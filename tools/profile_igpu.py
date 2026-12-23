@@ -18,7 +18,8 @@ from exllamav3 import Config, Model, Cache, Tokenizer, Generator, Job
 MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else '/var/home/fine/AI-slop/exllamav3/models/Qwen4-35B-A3B-EXL3-KFC-3.50bpw'
 PP = int(sys.argv[2]) if len(sys.argv) > 2 else 2048
 TG = int(sys.argv[3]) if len(sys.argv) > 3 else 128
-SEQ = max(2048, ((PP + TG + 64 + 255) // 256) * 256)
+DEPTH = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+SEQ = max(2048, ((DEPTH + PP + TG + 64 + 255) // 256) * 256)
 
 config = Config.from_directory(MODEL_DIR)
 config.max_seq_len = SEQ
@@ -30,9 +31,16 @@ gen = Generator(model = model, cache = cache, tokenizer = tok)
 
 sentence = "The quick brown fox jumps over the lazy dog. "
 prompt = sentence
-while len(tok.encode(prompt, add_bos = True)[0]) < PP:
+while len(tok.encode(prompt, add_bos = True)[0]) < DEPTH + PP:
     prompt += sentence
-ids = tok.encode(prompt, add_bos = True)[0].tolist()[:PP]
+ids = tok.encode(prompt, add_bos = True)[0].tolist()[:DEPTH + PP]
+
+if DEPTH:
+    # Warm the prefix cache so the measured prefill starts at DEPTH tokens.
+    gen.enqueue(Job(input_ids = [torch.tensor(ids[:DEPTH], dtype = torch.long).unsqueeze(0)], max_new_tokens = 1))
+    while gen.num_remaining_jobs():
+        gen.iterate()
+    torch.cuda.synchronize()
 
 gen.enqueue(Job(input_ids = [torch.tensor(ids, dtype = torch.long).unsqueeze(0)], max_new_tokens = TG))
 
@@ -48,5 +56,5 @@ while gen.num_remaining_jobs():
         first = time.perf_counter() - t0
 torch.cuda.synchronize()
 total = time.perf_counter() - t0
-print(f"PP {PP}: prefill {first:.2f} s -> {PP / first:.1f} T/s")
+print(f"PP {PP} @ depth {DEPTH}: prefill {first:.2f} s -> {PP / first:.1f} T/s")
 print(f"TG {TG}: {total - first:.2f} s -> {TG / (total - first):.1f} T/s, {steps} iterations")
