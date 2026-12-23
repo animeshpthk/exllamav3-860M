@@ -18,7 +18,7 @@ from exllamav3 import Config, Model, Cache, Tokenizer, Generator, Job
 MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else '/var/home/fine/AI-slop/exllamav3/models/Qwen4-35B-A3B-EXL3-KFC-3.50bpw'
 PP = int(sys.argv[2]) if len(sys.argv) > 2 else 2048
 TG = int(sys.argv[3]) if len(sys.argv) > 3 else 128
-SEQ = ((PP + TG + 64 + 255) // 256) * 256
+SEQ = max(2048, ((PP + TG + 64 + 255) // 256) * 256)
 
 config = Config.from_directory(MODEL_DIR)
 config.max_seq_len = SEQ

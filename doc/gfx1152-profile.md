@@ -1,0 +1,55 @@
+# gfx1152 (Radeon 860M / Krackan) profile notes
+
+Device: AMD Radeon 860M, gfx1152, 8 CU, GTT shared with host.
+Model: Qwen4-35B-A3B EXL3-KFC 3.50bpw (256 experts, 8 active, GDN + QSA hybrid),
+no draft model.
+Tool: `tools/profile_igpu.py` (PP 2048, TG 128/TG 1).
+
+## Baseline (single run, exploratory; clock variance is +-2-3 %)
+
+| shape | rate |
+|---|---:|
+| PP 2048 prefill | 292.9 T/s |
+| TG 128 decode | 11.0 T/s (no draft model) |
+
+## Kernel trace
+
+`rocprofv3 --kernel-trace -f csv` needs `ROCPROFILER_REGISTER_ENABLED=1`:
+`exllamav3/__init__.py` defaults it to 0 (to keep the HSA event thread from
+spinning), which also disables kernel dispatch records. Without it the trace
+is empty.
+
+Inference-only window (from the first attention kernel onward), 170,624
+dispatches, 14.58 s kernel time over a 28.26 s span:
+
+| share | kernel | note |
+|---:|---|---|
+| 21.8 % | `Cijk_Ailk_Bljk_HSS_BH_MT64x32x8...` | hipBLAS, 390 calls |
+| 8.8 % | `_gr_dots_split_h_kernel` | custom |
+| 8.6 % | `_qsa_union_attn_kernel` | QSA attention |
+| 5.1 % | `Cijk_Ailk_Bljk_HHS_BH_MT128x128x16...` | hipBLAS f16 |
+| 4.9 % | `_gr_gate_4stream_kernel` | custom |
+| ~8.5 % | `igemm_had_rdna_kernel<...>` | INT8 prefill, all variants |
+| ~10 % | `exl3_gemm_kernel<...>` | EXL3 quantized GEMM, all variants |
+| ~8.5 % | torch `gather`/`index_copy`/`add`/elementwise | dense per-expert MoE path |
+| 1.3 % | `Cijk_Ailk_Bljk_HSS_...MT128x32x16` | hipBLAS |
+| ~1.5 % | GDN (`recompute_w_u_fwd`, `chunk_gated_delta_rule...`) | |
+| 1.4 % | `_paged_attn_prefill_kernel` | |
+| 1.9 % | `had_r_128_quant_int8_smem_rdna_wmma_kernel<true>` | |
+
+## Observations
+
+1. **hipBLAS GEMMs are ~27 % of inference kernel time**, mostly the
+   `MT64x32x8` HSS kernel. `rocm/wmma_gemm.cu` has no gfx1152 table (only
+   gfx1151 and gfx1100/1101), so these calls stay on hipBLAS; the
+   `EXL3_WMMA_DEV_ARCH` compile-time mapping is also 0 for `__gfx1152__`,
+   so the WMMA kernels are stubs in this build.
+2. **Dense per-expert MoE artifacts**: ~8.5 % in torch-native
+   gather/index_copy/add/elementwise kernels. The model's experts have six
+   different bitrates (2.0-5.0), so `uniform_k` is false and the fused MoE
+   paths are never built (block_sparse_mlp.py `load_local`).
+3. **rocBLAS SGEMM issue (ROCm/rocm-libraries #17726)**: the `SB_MT32x32x8`
+   kernels appear, 5 TN calls for 103 ms (~0.7 % of the window) plus one
+   negligible NN call. Real but not a main contributor in this model.
+4. **Launch-bound**: 170k dispatches, ~48 % of the span is gaps. `EXL3_GRAPHS`
+   defaults to 0 on ROCm.
