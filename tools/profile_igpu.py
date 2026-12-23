@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Prefill/decode baseline for one model through the exllamav3 API.
+
+Loads a model, runs a fixed PP-token prefill followed by TG decode steps and
+prints the per-phase rate. It is the baseline a rocprofv3 kernel trace is
+attributed to, not a benchmark harness: one shape, one repetition, no warmup
+beyond the prefill itself, and the content of the prompt is irrelevant.
+
+Usage:
+    python tools/profile_igpu.py [model_dir] [pp] [tg]
+"""
+import sys, time
+
+sys.path.append('/var/home/fine/AI-slop/exllamav3/exllamav3')
+import torch
+from exllamav3 import Config, Model, Cache, Tokenizer, Generator, Job
+
+MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else '/var/home/fine/AI-slop/exllamav3/models/Qwen4-35B-A3B-EXL3-KFC-3.50bpw'
+PP = int(sys.argv[2]) if len(sys.argv) > 2 else 2048
+TG = int(sys.argv[3]) if len(sys.argv) > 3 else 128
+SEQ = ((PP + TG + 64 + 255) // 256) * 256
+
+config = Config.from_directory(MODEL_DIR)
+config.max_seq_len = SEQ
+model = Model.from_config(config)
+cache = Cache(model, max_num_tokens = SEQ)
+model.load(progressbar = False)
+tok = Tokenizer.from_config(config)
+gen = Generator(model = model, cache = cache, tokenizer = tok)
+
+sentence = "The quick brown fox jumps over the lazy dog. "
+prompt = sentence
+while len(tok.encode(prompt, add_bos = True)[0]) < PP:
+    prompt += sentence
+ids = tok.encode(prompt, add_bos = True)[0].tolist()[:PP]
+
+gen.enqueue(Job(input_ids = [torch.tensor(ids, dtype = torch.long).unsqueeze(0)], max_new_tokens = TG))
+
+torch.cuda.synchronize()
+t0 = time.perf_counter()
+first = None
+steps = 0
+while gen.num_remaining_jobs():
+    gen.iterate()
+    steps += 1
+    if first is None:
+        torch.cuda.synchronize()
+        first = time.perf_counter() - t0
+torch.cuda.synchronize()
+total = time.perf_counter() - t0
+print(f"PP {PP}: prefill {first:.2f} s -> {PP / first:.1f} T/s")
+print(f"TG {TG}: {total - first:.2f} s -> {TG / (total - first):.1f} T/s, {steps} iterations")
