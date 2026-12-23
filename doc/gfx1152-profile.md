@@ -120,3 +120,8 @@ glue.
 
 Decode is launch-bound, not FLOP-bound: the fix direction is fewer launches
 (EXL3_GRAPHS, fused MoE, fewer torch glue ops), not faster single kernels.
+
+`EXL3_GRAPHS=1` A/B on the same workload: decode 12.4/11.7 T/s with graphs vs
+12.3/11.9 without, prefill unchanged. Confirms the documented ROCm default
+(HIP graph replay is not faster per node): leave graphs off, and reduce
+launches structurally instead (fused MoE, fewer torch glue ops).
