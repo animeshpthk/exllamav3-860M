@@ -79,6 +79,7 @@ struct Exl3WmmaTable
     const Exl3WmmaEntry* entries;
     int count;
     int min_m;      // > 0 for tables without local tuning
+    const char* arch;  // gcnArchName the table was tuned for
 };
 
 #ifdef EXL3_WMMA_INSTANTIATE

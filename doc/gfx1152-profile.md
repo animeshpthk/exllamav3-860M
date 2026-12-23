@@ -125,3 +125,21 @@ Decode is launch-bound, not FLOP-bound: the fix direction is fewer launches
 12.3/11.9 without, prefill unchanged. Confirms the documented ROCm default
 (HIP graph replay is not faster per node): leave graphs off, and reduce
 launches structurally instead (fused MoE, fewer torch glue ops).
+
+## Per-shape WMMA table tuning
+
+tools/tune_wmma.py swept the 24 traced shapes across the 21 configs: every
+shape beat hipBLAS (mean x4.01 in the microbench) and got an entry in a new
+gfx1152 table, selected by arch name (gfx1151 keeps its 532-entry table; both
+share the same kernel bodies).
+
+End-to-end A/B, previous routing build vs tuned-table build, interleaved:
+
+| arm | run 1 | run 2 |
+|---|---:|---:|
+| previous table (gfx1151 configs) | 430.5 | 435.6 |
+| gfx1152 tuned table | 453.4 | 414.1 |
+
+Neutral within the +-5% clock noise: the routing patch was the win, per-shape
+config retuning adds nothing measurable on this workload. The table is kept
+because it is the gfx1152-specific data and is not a regression.
