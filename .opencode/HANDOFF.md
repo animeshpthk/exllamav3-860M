@@ -1,6 +1,6 @@
 # HANDOFF — exllamav3 gfx1152 tuning fork
 
-Updated: 2026-12-24 (Fix 1 U-boost measured; 5-role Hy4.1 orchestration config committed at `7c205bcb`).
+Updated: 2026-12-24 (Fix 2a rejected/reverted; user pivot to stability, warnings, bugs, memory efficiency and graceful OOM behavior).
 
 ## Compaction block (read this first after a fresh context)
 
@@ -17,17 +17,24 @@ deliverables and workflow rules live in `AGENTS.md`,
 them instead of duplicating work in the orchestrator context.
 
 Repo: `/var/home/fine/AI-slop/exllamav3/exllamav3`, branch `gfx1152-tuning`,
-HEAD `7c205bcb` (roles/config commit: thin DeepSeek dispatcher + fresh Hy4.1
-scout/implementer/verifier/integrator roles and relative edit grant fix;
-roles workflow ready). Last code commit `9db7015f` (Fix 1 `EXL3_GEMV_U_BOOST`).
+HEAD `1d680800` (docs: Fix 2a rejected/reverted + user pivot to
+stability/memory/OOM; prior HEAD `4cb1283b`); tree clean. Last code commit
+`9db7015f` (Fix 1 `EXL3_GEMV_U_BOOST`). Fix 2a
+(`EXL3_MOE_DEC_REL_FENCE`) was rejected and fully reverted; installed `.so`
+sha256 `c3e54cc226a5cc11fd7fc46e99655a60bd8370b38f57aa8343719b2ac61a7297`
+(Fix 1 baseline).
 Model: `/var/home/fine/AI-slop/exllamav3/models/Qwen4-35B-A3B-EXL3-KFC-3.50bpw`.
 Hardware: AMD Radeon 860M, gfx1152, 8 CU / 4 WGP, 22.35 GiB GTT, ROCm 10.2
 (torch 2.13.0+rocm10.0.0 in `/var/home/fine/AI-slop/exllamav3/venv`).
 Active jobs: none. No GPU jobs running; one GPU owner at a time, TabbyAPI idle.
-Next step: launch fresh `hy4-scout`/`hy4-implementer` per
-`/tmp/opencode/roofline_fix_plan.md` (Fix 2+).
+**User pivot (2026-12-24):** pause speed tuning; focus next on **stability,
+warnings, bugs, memory efficiency, and graceful behavior under extreme OOM
+situations**. Next step: launch a fresh `hy4-scout` for a stability/memory/OOM
+audit + concrete plan. Speed plan `/tmp/opencode/roofline_fix_plan.md` (Fix 3+)
+is **deferred**, not active.
 
 Recent commits:
+- `4cb1283b` handoff: record roles config commit `7c205bcb` for compaction.
 - `7c205bcb` config: thin DeepSeek dispatcher + fresh Hy4.1 scout/implementer/verifier/integrator roles (relative edit grant fix); roles workflow ready.
 - `9db7015f` rocm: Fix 1 `EXL3_GEMV_U_BOOST` — deeper GEMV k-tile pipeline,
   +2–3% steady decode (sclk-normalized +2.88% mean), bit-exact digest/KLD 0,
@@ -53,11 +60,16 @@ at `/tmp/opencode/exllamav3_ext.pre_uboost.so` sha `1bd65132…`; Fix 1 copy
 `/tmp/opencode/exllamav3_ext.uboost1.so` sha `c3e54cc2…` (see `.so` notes at
 end for same-code A/B swapping).
 
-Key reports/plans: `/tmp/opencode/roofline_fix_plan.md` (ranked fixes),
-`/tmp/opencode/upstream_vs_fixes_bench_valid.md` (valid upstream comparison;
-`/tmp/opencode/upstream_vs_fixes_bench.md` is INVALID, do not cite),
+Key reports/plans: `/tmp/opencode/roofline_fix_plan.md` (ranked speed fixes,
+DEFERRED), `/tmp/opencode/upstream_vs_fixes_bench_valid.md` (valid upstream
+comparison; `/tmp/opencode/upstream_vs_fixes_bench.md` is INVALID, do not cite),
 `/tmp/opencode/hy_profile_report.md` (decode/prefill traces),
-`/tmp/opencode/impl-agent-roles-docs.md` (5-role docs implementation).
+`/tmp/opencode/impl-agent-roles-docs.md` (5-role docs implementation),
+`/tmp/opencode/scout-fix2-moe-down.md`,
+`/tmp/opencode/impl-fix2a-moe-down-fence.md`,
+`/tmp/opencode/verify-fix2a-moe-down-fence.md`,
+`/tmp/opencode/impl-revert-fix2a.md` (Fix 2a rejected/reverted),
+`/tmp/opencode/integrate-fix2a-negative.md`.
 
 Quality gate used in this fork: **no fp16 reference exists**; compare fork build
 vs dense/reference path at same config on saved logits KLD + byte-identical
@@ -125,6 +137,19 @@ near-ties. Report mean/median/max KLD and confident top-1.
     GEMV single/splitk and lm_head improve ~20–44% with no spills; mixed MoE
     gate/up flat and VGPR 64→88, down −4%. Net +2–3% decode, less than scout's
     +7–13% estimate.
+- **Fix 2a (`EXL3_MOE_DEC_REL_FENCE`) — REJECTED, REVERTED** (details in
+  `doc/gfx1152-profile.md`): agent-scope release atomics on the two arrival
+  counters of `exl3_gemv_fused_epilogue`, keeping last-arrival acquire fence;
+  new `.so` `2499f6da…` vs baseline `c3e54cc2…`. Bit-exact gates (greedy digest
+  `0f74b523…`, teacher-forced decode KLD 0, 192-pos prefill KLD 0), no hangs.
+  4 interleaved warm steady PP2048/TG128 d0 pairs at sclk 2990–3000 MHz: raw TG
+  −2.60/−3.05/+1.32/−5.10% (mean −2.36%, median −2.83%), clock-normalized mean
+  −2.51% (0/4 ≥ +2%); PP moved −1.36% mean (±3–5% system noise caveat). Two
+  order-reversed `profile_igpu 32 64` traces: down/control normalized +1.5% /
+  −2.9% (~0% mean), controls swinging −15.7%/+2.7%; grid `(8192,8)`, VGPR 88,
+  scratch 0 invariant. Both falsifier legs unmet; source reverted to HEAD
+  `4cb1283b`, rebuilt `BUILD_EXIT=0` (`build/build_revert_fix2a.log`), installed
+  `.so` back to `c3e54cc2…`, digest sanity `0f74b523…`.
 - Hy4.1 flash profiling report: `/tmp/opencode/hy_profile_report.md`.
   Decode trace (`/tmp/opencode/dec2-trace_kernel_trace.csv`): ~1034 launches/tok,
   92.8% GPU busy, 5.7 ms/tok host gap (7.2%), only 54 kernel names, top 10 =
@@ -177,24 +202,18 @@ near-ties. Report mean/median/max KLD and confident top-1.
 - **Completed**: 5-role agent config/docs alignment (`7c205bcb`: AGENTS.md,
   SKILL.md, `.opencode/agents/*.md`, this HANDOFF) — no code/build/GPU changes;
   roles workflow ready; main `.so` remains Fix 1 `9db7015f` / `c3e54cc2…`.
-  Active jobs: none. No GPU jobs running.
-- **Next iteration**: launch a fresh `hy4-scout` (or `hy4-implementer` if an
-  approved plan exists) per `/tmp/opencode/roofline_fix_plan.md` (Fix 2+),
-  then fresh `hy4-verifier` and `hy4-integrator` per the role workflow above.
-  Candidates in plan order:
-  1. **Fix 2** — MoE down epilogue fence -> release/acquire atomics / split-K
-     retune (`exl3_gemv_kernel_rdna.cuh:783-889`,
-     `exl3_gemv_multirow_rdna.cu:2101-2134`), +1–4% decode.
-  2. **Fix 3** — Nontemporal/evict-first weight loads (`hc_mix.cu:679-690`,
-     `exl3_gemv_tiles_rdna.cuh:492`), +1–3% decode or regress; env-gate.
-  3. **Fix 4** — Prefill K=5.0 / 32–48-row MoE tiles
-     (`exl3_moe_kernel.cuh:96-151`), +1.5–3.5% prefill.
-  4. **Fix 5** — Group-width crash fix (`exl3_moe.cu:223-231,645-655`,
-     `MOE_SMS_PER_EXPERT=8` vs `num_sms=4`) to unblock MOE_BPS/PIPE diagnostics;
-     0% direct.
-  5. **Fix 6** — Async/device-side MoE tier planning preserving wide tiles,
-     +2–6% prefill.
-  6. Optional `lm_head` / U-single bits7–8 sweep post Fix 1.
+- **Completed**: Fix 2a release/acquire epilogue experiment — bit-exact but
+  REJECTED by independent verifier (no paired TG gain, no down-kernel trace
+  reduction); reverted to HEAD `4cb1283b`, rebuilt `.so` `c3e54cc2…`, digest
+  sanity `0f74b523…`. Active jobs: none. No GPU jobs running.
+- **Next step (user pivot, 2026-12-24)**: launch a fresh `hy4-scout` for a
+  **stability / warnings / bugs / memory-efficiency / extreme-OOM graceful
+  behavior** audit and concrete plan (including the `num_sms=4` vs
+  `MOE_SMS_PER_EXPERT=8` load crash and memory/OOM paths), then implementer ->
+  verifier -> integrator per the role workflow. **Speed tuning is paused**:
+  `/tmp/opencode/roofline_fix_plan.md` (Fix 3 nontemporal loads, Fix 4 prefill
+  wide tiles, Fix 5 group-width crash in speed context, Fix 6 async MoE tier
+  planning, `lm_head`/U-single sweep) is **deferred** until further notice.
 
 Ranked levers (original hy-profile estimates; superseded by the corrected
 roofline/fix-plan numbers in the compaction and measured state above — e.g.
@@ -219,6 +238,8 @@ Fix 1 U-boost delivered +2–3%, not +7–13%, and prefill MoE wide tiles
    separate from plain-decode parity.
 
 Dead ends already measured (do not repeat):
+- Fix 2a `EXL3_MOE_DEC_REL_FENCE` (agent-scope release atomics on MoE down
+  epilogue arrival counters; bit-exact, no wall-time gain; reverted).
 - mixed-K option A grouped launches; `EXL3_MIXED_K=1`; `EXL3_GEMV_MR_M1=0`;
   LDS/direct GEMV cores; `EXL3_MOE_SHARED_STREAM=0`; `EXL3_MOE_FUSED_ROWS>512`
   or losing 64-row wide MoE tiles; KV 8-bit at 16K; `EXL3_GRAPHS=1`;
@@ -246,8 +267,10 @@ Useful llama.cpp fork docs for ideas: `/var/home/fine/gitclones/llama-cpp-860M`
 - GPU clock ramps 720→3000 MHz; single-pair deltas under ~8% are noise. TabbyAPI
   on :5000 must be idle; no builds/CPU-heavy work during a measurement; one GPU
   owner at a time. Saved `.so` backups in `/tmp/opencode`: `exllamav3_ext.pre_uboost.so`
-  (baseline before Fix 1, sha `1bd65132…`), `exllamav3_ext.uboost1.so` (Fix 1,
-  sha `c3e54cc2…`), `exllamav3_ext.tuned.so` (pre-option-B dense/WMMA),
+  (baseline before Fix 1, sha `1bd65132…`), `exllamav3_ext.uboost1.so` /
+  `fix2a_baseline.so` (Fix 1 / installed baseline, sha `c3e54cc2…`),
+  `exllamav3_ext.fix2a.so` (rejected Fix 2a build, sha `2499f6da…`, do not
+  install), `exllamav3_ext.tuned.so` (pre-option-B dense/WMMA),
   `exllamav3_ext.mixedk1.so`, `exllamav3_ext.mixedk2.so`. Fix-1 A/B swapped
   these two `.so`s (Python API unchanged); old pre-mixed-k signatures lack
   newer Python kwargs, so prefer same-build env knob A/B (`EXL3_MIXED_K_FUSED=0`).

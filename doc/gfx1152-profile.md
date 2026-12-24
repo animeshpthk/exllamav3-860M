@@ -275,3 +275,76 @@ mean 7.34 → 5.64 ms, VGPR 32→40; `exl3_gemv_mr_dot_single<5>` 130.8 → 73.6
 VGPR 40→64; no scratch spills), while mixed MoE gate/up is flat (165.0 →
 165.1 µs) and its VGPR rises 64→88, down improves ~4%. Net decode gain is a
 modest +2–3%. Kept default on: bit-exact, no regression, small positive win.
+
+### Fix 2a (rejected, reverted): release/acquire arrival in MoE down fused epilogue
+
+Target: `exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_kernel_rdna.cuh`,
+`exl3_gemv_fused_epilogue` (called by `exl3_moe_dec_dot_mixed<2,true,4>` on the
+decode down path, plus other non-gated callers). Compile-time gate
+`#ifndef EXL3_MOE_DEC_REL_FENCE / #define EXL3_MOE_DEC_REL_FENCE 1` (default on;
+`-DEXL3_MOE_DEC_REL_FENCE=0` restores the previous code). Steps 2 (`seg_counter`)
+and 4 (`red_counter`) replaced wave-uniform `__threadfence()` + `atomicAdd` with
+`__hip_atomic_fetch_add(..., __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT)` on
+`lane == 0`; steps 3/5 kept `__threadfence()` acquire on the last-arriving warp,
+counter resets and `exl3_gemv_had_out_128_{f,h}` verbatim. Ordering only, no
+arithmetic or reduction-order change; no Python/host API change.
+
+gfx1152 ISA findings from standalone `amdclang++ --offload-arch=gfx1152` probes:
+`__threadfence()` is **agent-scope seq_cst** (not system-scope), lowering to
+`s_waitcnt lgkmcnt(0); s_waitcnt_vscnt null,0x0; buffer_gl1_inv; buffer_gl0_inv`;
+the release atomic lowers to the same waitcnts plus
+`global_atomic_add_u32 ... glc` without `buffer_gl*_inv`. At HEAD the epilogue
+executed 1296 fences/launch = 51,840 agent-scope seq_cst fences/tok, 88.9% on the
+two arrival sites. The acquire invalidation must stay on last-arriving warps
+(bypassing it is an L0/L1 coherence hazard on gfx1152); `__ldcg` on vector Cb
+loads is a dead end (4 scalar 32-bit atomic loads per lane).
+
+Build: `build/build_fix2a.log`, `BUILD_EXIT=0`, 3 dependent TUs rebuilt; new `.so`
+sha256 `2499f6da2627204460c1e827e1e1cd99586b9ceec04d0c095f11d604f397446a`
+(`/tmp/opencode/exllamav3_ext.fix2a.so`) vs baseline Fix 1 `.so`
+`c3e54cc226a5cc11fd7fc46e99655a60bd8370b38f57aa8343719b2ac61a7297`
+(`/tmp/opencode/fix2a_baseline.so`). Correctness was **bit-exact** in both
+implementer and independent verifier runs: greedy 24-token digest identical
+(`0f74b52300a6151f112ee90b71483895153071e889b04222a93fdf2d98af01fa`),
+teacher-forced 24-step decode logits KLD mean/median/max 0 and max abs diff 0
+(top-1 100%, 23/23 confident), cache-less 192-position prefill logits KLD 0
+(top-1 100%, 186/186), no hangs across 8 verifier runs.
+
+Interleaved order-reversed same-code `.so` swap A/B, warm steady decode
+(`/tmp/opencode/bench_uboost_steady.py`, PP2048/TG128 d0, 16-token warm decode,
+sclk 2990–3000 MHz, mclk 1000 MHz; ±5% single-run clock/thermal noise caveat,
+sclk ramps 720→3000 MHz; PP2048 is unaffected by this decode-only change):
+
+| pair | order | base TG128 @ sclk | new TG128 @ sclk | raw Δ | clock-norm Δ @2990 MHz | PP Δ |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | base, new | 19.97 @ 2996 | 19.45 @ 2997 | −2.60% | −2.64% | −2.13% |
+| 2 | new, base | 19.97 @ 2991 | 19.36 @ 2996 | −3.05% | −3.22% | +1.59% |
+| 3 | new, base | 19.76 @ 2990 | 20.02 @ 3000 | +1.32% | +0.98% | −0.04% |
+| 4 | base, new | 19.60 @ 2992 | 18.60 @ 2994 | −5.10% | −5.17% | −4.86% |
+
+Raw TG Δ mean **−2.36%** / median **−2.83%** (unpaired 19.825 → 19.358 T/s);
+clock-normalized mean **−2.51%** / median **−2.93%**; 0/4 pairs ≥ +2%. PP also
+moved −1.36% mean, so the TG shift is system/thermal noise, not a proven
+regression — but definitively no ≥2% gain.
+
+Clock-normalized trace check (2 order-reversed pairs, `profile_igpu 32 64`,
+`ROCPROFILER_REGISTER_ENABLED=1 rocprofv3 --kernel-trace`): target
+`exl3_moe_dec_dot_mixed<2, true, 4>` grid `(8192,8,1)` workitems, VGPR 88,
+scratch 0, LDS 0 (all invariant) showed no reduction; down/`gr_finalize_decode_kernel`
+control median ratio moved +1.5% (pair 1, base→new) and −2.9% (pair 2,
+new→base), ≈0% mean. Untouched control kernels swung widely (gate/up
+`exl3_moe_dec_dot_mixed<2,false,4>` −15.7% / +2.7% on means), confirming
+clock/thermal dominance. No VGPR or scratch regressions in other
+`exl3_gemv_fused_epilogue` callers.
+
+**Verdict: REJECT** on both legs of the scout falsifier (no ≥2% paired steady TG
+gain AND no ≥5% clock-normalized down-kernel reduction). The ISA-level removal of
+`buffer_gl*_inv` on 88.9% of arrivals yields no measurable wall time here (the
+waitcnt drain likely already overlaps the epilogue tail). Change fully reverted to
+HEAD `4cb1283b`, rebuilt in steambox (`build/build_revert_fix2a.log`,
+`BUILD_EXIT=0`), installed `.so` back to baseline `c3e54cc2…` byte-identical to
+`/tmp/opencode/fix2a_baseline.so`, and greedy digest `0f74b523…` reproduced.
+Reports: `/tmp/opencode/scout-fix2-moe-down.md`,
+`/tmp/opencode/impl-fix2a-moe-down-fence.md`,
+`/tmp/opencode/verify-fix2a-moe-down-fence.md`,
+`/tmp/opencode/impl-revert-fix2a.md`.
