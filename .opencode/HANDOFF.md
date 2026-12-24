@@ -99,12 +99,11 @@ near-ties. Report mean/median/max KLD and confident top-1.
 - **Completed**: upstream-vs-fixes benchmark (`/tmp/opencode/upstream_vs_fixes_bench.md`,
   raw logs/results in `/tmp/opencode`; upstream worktree at
   `/tmp/opencode/exllav3_upstream`). Repo clean, `.so` untouched.
-- **Running**: fresh `hy4-scout` (Hy4.1 flash) subagent doing read-only
-  fix discovery from `/tmp/opencode/hy_profile_report.md` + source audit
-  (mixed MoE decode kernels first, then prefill MoE occupancy/tiling, HC
-  decode, lm_head, async tier planning). Deliverable
-  `/tmp/opencode/roofline_fix_plan.md`. `/tmp/opencode/upstream_vs_fixes_bench.md`
-  now has an INVALID banner; reject any fix-plan claim that cites its numbers.
+- **Stopped**: the first fix-discovery `hy4-scout`
+  (`ses_d58a6343bffev2XQz4bxO0MQNK`) was interrupted because it had been
+  launched on the invalid benchmark report. Discard any partial
+  `/tmp/opencode/roofline_fix_plan.md`; relaunch a fresh fix scout only after
+  the corrected benchmark report exists.
 - **Pending**: corrected upstream-vs-fixes benchmark (new harness copy using
   `sys.path.insert(0, upstream_root)` and asserting `exllamav3.__file__` /
   `exllamav3_ext.__file__` match arm) to replace the invalid report.
