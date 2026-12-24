@@ -19,20 +19,45 @@ them; never trust recalled numbers over them.
 
 ## Agents
 
-Configured in `.opencode/opencode.json` and `.opencode/agents/`:
+Configured in `.opencode/opencode.json` and `.opencode/agents/` (fresh Hy4.1
+flash context per phase):
 
-- **`exl3-orchestrator`** (primary, `opencode-go/deepseek-v4.1-flash`): collects
-  evidence, delegates read-only profiling/benchmarking/research to fresh
-  `hy4-scout` subagents, then implements, builds, verifies and commits.
-- **`hy4-scout`** (subagent, `opencode-go/hy4-flash`, fresh context per phase):
-  read-only info gathering, llama.cpp fork doc mining, kernel/host profiling,
-  benchmark matrices, roofline analysis and concrete fix proposals. Writes only
-  `/tmp/opencode/**`; never edits tracked files or commits.
+- **`exl3-orchestrator`** (primary, `opencode-go/deepseek-v4.1-flash`): thin
+  dispatcher only. Launches fresh subagents with self-contained prompts, reads
+  only their concise finals plus `AGENTS.md`, `.opencode/HANDOFF.md` and
+  `SKILL.md`, and decides the next phase. Does not read source trees, traces,
+  logs or full reports; does not edit files, build, run GPU jobs or commit
+  (shell limited to `git status`, `git log`, `git diff --stat`).
+- **`hy4-scout`** (subagent, `opencode-go/hy4-flash`, read-only): info gathering,
+  llama.cpp fork doc mining, source audit, kernel/host profiling, benchmark
+  matrices, roofline analysis and concrete fix proposals. Writes only
+  `/tmp/opencode/**` (deliverable `/tmp/opencode/scout-<topic>.md`); never edits
+  tracked files, rebuilds the main `.so`, commits or pushes.
+- **`hy4-implementer`** (subagent, `opencode-go/hy4-flash`, write-enabled):
+  implements exactly one approved plan behind an env/compile gate (off path =
+  old behavior), saves the baseline `.so` under `/tmp/opencode/`, builds in
+  distrobox `steambox`, and runs correctness gates only (greedy digest +
+  prefill/decode logits KLD). No performance benchmarks/traces, no docs/HANDOFF
+  edits, no commits/push, no scratch files in the repo. Deliverable
+  `/tmp/opencode/impl-<topic>.md`.
+- **`hy4-verifier`** (subagent, `opencode-go/hy4-flash`, read-only): independent
+  verification of the built change — interleaved A/B benchmarks, traces,
+  digest/KLD re-checks and an ACCEPT/REJECT/NEEDS-WORK verdict. May copy saved
+  untracked baseline/new `.so` from `/tmp/opencode/` for same-code A/B and must
+  restore the new-build `.so` on every exit path. No source/doc edits, builds,
+  commits or push. Deliverable `/tmp/opencode/verify-<topic>.md`.
+- **`hy4-integrator`** (subagent, `opencode-go/hy4-flash`, write-enabled):
+  updates durable docs (`doc/gfx1152-profile.md`, `doc/mixed-k-moe.md` as
+  relevant) and `.opencode/HANDOFF.md` from the accepted implementer + verifier
+  reports, then makes one coherent commit with measured before/after, config
+  and quality evidence (`git commit --no-gpg-sign`). No source edits, builds,
+  GPU jobs or push. Deliverable `/tmp/opencode/integrate-<topic>.md`.
 
-Workflow: delegate read-only work to `hy4-scout`; do not duplicate it in the
-main context; validate the artifacts it returns; implement/measure/commit in the
-orchestrator. One GPU job at a time; keep TabbyAPI idle; no concurrent builds
-during measurements.
+Workflow: scout -> implementer -> verifier -> integrator, each in a fresh
+context; the orchestrator reads only concise finals and artifact paths and
+never duplicates subagent work. A reject/needs-work verdict goes to a fresh
+implementer or scout. One GPU owner at a time; keep TabbyAPI idle; no
+concurrent builds or measurements during a GPU job.
 
 ## Rules
 

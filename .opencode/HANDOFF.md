@@ -1,15 +1,36 @@
 # HANDOFF — exllamav3 gfx1152 tuning fork
 
-Updated: 2026-12-24 (after adding `.opencode` orchestration/compaction files).
+Updated: 2026-12-24 (Fix 1 U-boost measured; 5-role Hy4.1 orchestration config).
 
 ## Compaction block (read this first after a fresh context)
 
-Repo: `/var/home/fine/AI-slop/exllamav3/exllamav3`, branch `gfx1152-tuning`.
+**Orchestration / roles (thin dispatcher):** `exl3-orchestrator` is a
+DeepSeek V4.1 Flash thin dispatcher only — no source/traces/logs/full-report
+reads, no edits, no builds, no GPU jobs, no commits; shell limited to `git
+status`, `git log`, `git diff --stat`. Each iteration launches fresh **Hy4.1
+flash** subagents in order `hy4-scout` -> `hy4-implementer` -> `hy4-verifier`
+-> `hy4-integrator`. Each writes its full report to
+`/tmp/opencode/{scout,impl,verify,integrate}-<topic>.md` and returns <=30 lines;
+the orchestrator reads only concise finals + artifact paths. Role permissions,
+deliverables and workflow rules live in `AGENTS.md`,
+`.opencode/skills/tuning-loop/SKILL.md` and `.opencode/agents/*.md` — consult
+them instead of duplicating work in the orchestrator context.
+
+Repo: `/var/home/fine/AI-slop/exllamav3/exllamav3`, branch `gfx1152-tuning`,
+HEAD `9db7015f` (last code commit; roles/docs commit follows this update).
 Model: `/var/home/fine/AI-slop/exllamav3/models/Qwen4-35B-A3B-EXL3-KFC-3.50bpw`.
 Hardware: AMD Radeon 860M, gfx1152, 8 CU / 4 WGP, 22.35 GiB GTT, ROCm 10.2
 (torch 2.13.0+rocm10.0.0 in `/var/home/fine/AI-slop/exllamav3/venv`).
+Active jobs: none. No GPU jobs running; one GPU owner at a time, TabbyAPI idle.
 
-Latest code commits before this `.opencode` commit:
+Recent commits:
+- `9db7015f` rocm: Fix 1 `EXL3_GEMV_U_BOOST` — deeper GEMV k-tile pipeline,
+  +2–3% steady decode (sclk-normalized +2.88% mean), bit-exact digest/KLD 0,
+  trace notes below.
+- `90808a5f` handoff: record valid import-isolated upstream-vs-fixes benchmark.
+- `e23c2692` handoff: stopped fix scout launched on invalid benchmark.
+- `a2b7309c` handoff: mark upstream benchmark invalid (editable install shadowed
+  `sys.path.append`).
 - `1293c14f` setup: patch ROCm ninja depfiles for header dependency tracking.
   Header edits now rebuild dependents; on a tree built before this, delete
   affected `.o` files or clean-build (stale `exl3_moe_inst_*.o` caused a hang).
@@ -21,6 +42,17 @@ Latest code commits before this `.opencode` commit:
   `6d80dea2` was the +21% prefill win).
 - `8ad2d7f1`/`3a30c045`/`5ec092df` mixed-K option A prototype (negative result,
   design note only; default off via `EXL3_MIXED_K`).
+
+Built main `.so` sha256 `c3e54cc2…` (Fix 1); baseline `.so` before Fix 1 saved
+at `/tmp/opencode/exllamav3_ext.pre_uboost.so` sha `1bd65132…`; Fix 1 copy
+`/tmp/opencode/exllamav3_ext.uboost1.so` sha `c3e54cc2…` (see `.so` notes at
+end for same-code A/B swapping).
+
+Key reports/plans: `/tmp/opencode/roofline_fix_plan.md` (ranked fixes),
+`/tmp/opencode/upstream_vs_fixes_bench_valid.md` (valid upstream comparison;
+`/tmp/opencode/upstream_vs_fixes_bench.md` is INVALID, do not cite),
+`/tmp/opencode/hy_profile_report.md` (decode/prefill traces),
+`/tmp/opencode/impl-agent-roles-docs.md` (5-role docs implementation).
 
 Quality gate used in this fork: **no fp16 reference exists**; compare fork build
 vs dense/reference path at same config on saved logits KLD + byte-identical
@@ -131,24 +163,37 @@ near-ties. Report mean/median/max KLD and confident top-1.
 ## Active job / next steps
 
 - **Completed**: valid upstream-vs-fixes benchmark
-  (`/tmp/opencode/upstream_vs_fixes_bench_valid.md`); repo clean.
-- **Completed**: fixed scout plan `/tmp/opencode/roofline_fix_plan.md`.
-- **Completed**: Fix 1 U-pipeline boost implemented, built, bit-exact quality
-  gates passed, A/B measured (see current state above). No active GPU jobs.
-- **Next**: pick next concrete fix from the plan. Candidates in order:
-  1. MoE down epilogue fence -> release/acquire atomics / split-K retune
-     (`exl3_gemv_kernel_rdna.cuh:783-889`, `exl3_gemv_multirow_rdna.cu:2101-2134`),
-     +1–4% decode.
-  2. Nontemporal/evict-first weight loads (`hc_mix.cu:679-690`,
+  (`/tmp/opencode/upstream_vs_fixes_bench_valid.md`; invalid predecessor
+  `/tmp/opencode/upstream_vs_fixes_bench.md` marked do-not-cite).
+- **Completed**: corrected roofline / fix plan `/tmp/opencode/roofline_fix_plan.md`.
+- **Completed**: Fix 1 U-pipeline boost — implemented, built, bit-exact quality
+  gates passed, interleaved A/B measured (+2–3% steady decode, not scout's
+  +7–13% estimate; see current state above).
+- **Active**: 5-role agent config/docs alignment (AGENTS.md, SKILL.md,
+  `.opencode/agents/*.md`, this HANDOFF) — no code/build/GPU changes;
+  main `.so` remains Fix 1 `9db7015f` / `c3e54cc2…`. No active GPU jobs.
+- **Next iteration**: launch a fresh `hy4-scout` (or `hy4-implementer` if an
+  approved plan exists) from `/tmp/opencode/roofline_fix_plan.md`, then fresh
+  `hy4-verifier` and `hy4-integrator` per the role workflow above. Candidates
+  in plan order:
+  1. **Fix 2** — MoE down epilogue fence -> release/acquire atomics / split-K
+     retune (`exl3_gemv_kernel_rdna.cuh:783-889`,
+     `exl3_gemv_multirow_rdna.cu:2101-2134`), +1–4% decode.
+  2. **Fix 3** — Nontemporal/evict-first weight loads (`hc_mix.cu:679-690`,
      `exl3_gemv_tiles_rdna.cuh:492`), +1–3% decode or regress; env-gate.
-  3. Prefill K=5.0 / 32–48-row MoE tiles (`exl3_moe_kernel.cuh:96-151`),
-     +1.5–3.5% prefill.
-  4. Group-width crash fix (`exl3_moe.cu:223-231,645-655`, num_sms=4 vs
-     MOE_SMS_PER_EXPERT=8) to unblock MOE_BPS/PIPE diagnostics; 0% direct.
-  5. Async/device-side MoE tier planning preserving wide tiles, +2–6% prefill.
-  6. Optional U-single bits7–8 sweep (lm_head) post Fix 1.
+  3. **Fix 4** — Prefill K=5.0 / 32–48-row MoE tiles
+     (`exl3_moe_kernel.cuh:96-151`), +1.5–3.5% prefill.
+  4. **Fix 5** — Group-width crash fix (`exl3_moe.cu:223-231,645-655`,
+     `MOE_SMS_PER_EXPERT=8` vs `num_sms=4`) to unblock MOE_BPS/PIPE diagnostics;
+     0% direct.
+  5. **Fix 6** — Async/device-side MoE tier planning preserving wide tiles,
+     +2–6% prefill.
+  6. Optional `lm_head` / U-single bits7–8 sweep post Fix 1.
 
-Ranked levers (from hy profile):
+Ranked levers (original hy-profile estimates; superseded by the corrected
+roofline/fix-plan numbers in the compaction and measured state above — e.g.
+Fix 1 U-boost delivered +2–3%, not +7–13%, and prefill MoE wide tiles
+~1.5–3.5%, not 10–15%):
 1. **Mixed MoE decode kernels** (14.85 ms/tok, 426 MB/tok at ~29 GB/s = ~43% roof
    at boost): `exl3_tiles_u_splitk()` gives U=1 for bits≥4 at T=2 (2–3 dwords/
    lane in flight) on small 256/512-block grids; deeper k-tile software
