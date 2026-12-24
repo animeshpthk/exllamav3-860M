@@ -1,0 +1,44 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "permissions": [
+    {
+      "action": "shell",
+      "resource": "*",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git push*",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "git * push*",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "gh pr *",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "gh issue *",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "gh api*",
+      "effect": "ask"
+    }
+  ],
+  "compaction": {
+    "auto": true,
+    "background": false,
+    "buffer": "20%",
+    "keep": {
+      "tokens": 15000
+    }
+  }
+}

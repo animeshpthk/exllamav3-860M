@@ -1,0 +1,149 @@
+# HANDOFF — exllamav3 gfx1152 tuning fork
+
+Updated: 2026-12-24 (after adding `.opencode` orchestration/compaction files).
+
+## Compaction block (read this first after a fresh context)
+
+Repo: `/var/home/fine/AI-slop/exllamav3/exllamav3`, branch `gfx1152-tuning`.
+Model: `/var/home/fine/AI-slop/exllamav3/models/Qwen4-35B-A3B-EXL3-KFC-3.50bpw`.
+Hardware: AMD Radeon 860M, gfx1152, 8 CU / 4 WGP, 22.35 GiB GTT, ROCm 10.2
+(torch 2.13.0+rocm10.0.0 in `/var/home/fine/AI-slop/exllamav3/venv`).
+
+Latest code commits before this `.opencode` commit:
+- `1293c14f` setup: patch ROCm ninja depfiles for header dependency tracking.
+  Header edits now rebuild dependents; on a tree built before this, delete
+  affected `.o` files or clean-build (stale `exl3_moe_inst_*.o` caused a hang).
+- `8a2894a6` moe: per-expert K inside fused and decode kernels (mixed-K
+  option B). Default on for mixed-K mul1 layers; `EXL3_MIXED_K_FUSED=0` restores
+  dense path for A/B.
+- `748c809f` doc: knob sweep (MOE_INT8, OCC_MAX, KV q8) and decode launch scope.
+- `d0275074` rocm: tuned gfx1152 WMMA GEMM table (neutral end-to-end; routing
+  `6d80dea2` was the +21% prefill win).
+- `8ad2d7f1`/`3a30c045`/`5ec092df` mixed-K option A prototype (negative result,
+  design note only; default off via `EXL3_MIXED_K`).
+
+Quality gate used in this fork: **no fp16 reference exists**; compare fork build
+vs dense/reference path at same config on saved logits KLD + byte-identical
+greedy digest. For decode kernels use teacher-forced prefill+decode logits
+(same prefix and forced suffix) because unconstrained decode can diverge on
+near-ties. Report mean/median/max KLD and confident top-1.
+
+## Current measured state
+
+- Dense vs mixed-K option B (same build, interleaved, BPW 3.50):
+  * PP2048 @ d0: dense 389.9/391.8 T/s → mixed 412.4/419.4 T/s (+6.4%).
+  * TG128: dense 9.9/9.3 T/s → mixed 13.9/13.8 T/s (+44%).
+  * 16K depth spot (PP512 TG64): dense 207.3 T/s / 9.3 T/s → mixed 214.4 / 14.3 T/s.
+  * Earlier WMMA-routing build at PP2048 @ d16K (PP2048): 376.4/352.9 T/s
+    vs llama.cpp fork 307.9 ± 5.0 (WMMA routing was +20% prefill).
+- vs llama.cpp fork (same Qwen4 class, IQ4_XS ~4.25bpw, q8_0 KV, 5 reps):
+  * llama.cpp: PP2048 d0 405.8 ± 2.6 T/s, d16K 307.9 ± 5.0; TG128 d0 23.74 ± 0.84,
+    d16K 23.21 ± 0.05 (plain decode, no draft).
+  * exllamav3 currently ~parity/slightly ahead at prefill d0, ahead at depth;
+    plain decode ~14 T/s vs 23.7 (~60%) even though exl3 is lower bpw — genuine
+    per-byte efficiency gap ~2×.
+- Correctness evidence for option B (vs dense, same model/config):
+  greedy 24-token digest identical; cache-less 192-pos prefill logits mean KLD
+  0.00142/median 0.00018, top-1 100% confident; teacher-forced 24-step decode
+  logits mean KLD 0.00326/median 0.00025, top-1 100%.
+- Hy4.1 flash profiling report: `/tmp/opencode/hy_profile_report.md`.
+  Decode trace (`/tmp/opencode/dec2-trace_kernel_trace.csv`): ~1034 launches/tok,
+  92.8% GPU busy, 5.7 ms/tok host gap (7.2%), only 54 kernel names, top 10 =
+  79.8% time. Active traffic ~2.74 GB/tok → ~37.5 GB/s at ~2 GHz trace clock
+  (~56 at boost) vs 101.4 GB/s pure-read roof.
+  * `exl3_moe_dec_dot_mixed<2,false,4>` gate/up: 9.09 ms/tok (12.4%), 284 MB/tok,
+    ~31/47 GB/s (31%/46% roof) — biggest bandwidth deficit.
+  * `exl3_moe_dec_dot_mixed<2,true,4>` down: 5.75 ms/tok (7.9%), 142 MB/tok,
+    ~25/37 GB/s (25%/36% roof).
+  * HC `gr_dots_decode` + `gr_finalize_decode`: 13.05 ms/tok (17.8%), 685 MB/tok,
+    ~52.5/79 GB/s (~78% roof at boost); 79 calls/tok each; hc_count=4,
+    hc_lowrank=256.
+  * lm_head `exl3_gemv_dot_kernel<8>`: 9.03 ms/tok (12.3%), 509 MB/tok,
+    ~56/85 GB/s (~84% roof at boost); K=8 U=1 in `exl3_tiles_u_single`.
+  * other MR dot GEMVs: 15.31 ms/tok (20.9%), 1.12 GB/tok, ~67–73/100 GB/s
+    (near roof at boost).
+  * non-MoE MR had_in+dot total 36.95 ms/tok (50.5%), ~44/66 GB/s.
+  * routing + act/merge 3.2 ms/tok (4.3%); attention ~0.36 ms/tok (0.5%).
+  Prefill trace (`/tmp/opencode/pre2-trace_kernel_trace.csv`, profiled shares):
+  `exl3_moe_kernel` 31.8% (1.83 TF vs ~5.8 TF practical roof; only 8 blocks
+  total, 512 threads × 128 VGPR = 1 block/CU), HC prefill Triton 16.0%,
+  `exl3_wmma` 14.1%, Hadamard/int8 13.8%, torch glue ~18.8%, GDN FLA 6.8%,
+  rocBLAS SGEMM 3.2%.
+- Host/PLE: `PLELayer.forward` only 0.44–0.57 ms/tok and ~2 KB/tok useful traffic
+  (exllamav3 PLE much lighter than llama.cpp's 20 GiB Q8 PLE). cProfile shows
+  CPU blocked on GPU drain: `expert_count.cpu().numpy()` 1.89 s per 2048-tok
+  chunk (40 D2H syncs), QSA union dedup `torch.sort` ~0.5 s/chunk at depth,
+  GDN recurrent stash `copy_`. Removing by forcing `EXL3_MOE_FUSED_ROWS=2048` +
+  `REC_INT=32768` regressed PP2048 to 425 vs 469–487 T/s because wide 64-row MoE
+  tiles are lost.
+- Knob sweep results (`ab_results.txt`, `/tmp/opencode`):
+  helps/needed defaults: `EXL3_GEMV_MR_M1=0` **−34.9% decode**, `EXL3_GEMV_LDS=1`
+  −20/−12%, `EXL3_ROCM_GEMV_TILES=0` −20%, `EXL3_MOE_SHARED_STREAM=0` −15.5%,
+  `EXL3_ROCM_FLA_TUNE=0` −19.5% TG (1 rep). Neutral: `EXL3_GEMV_TILES_T=1`,
+  `EXL3_HC_FOLD=0`, `EXL3_ROCM_MR_WEIGHTED=0`, `EXL3_ROCM_HALF_GEMV=0`,
+  `EXL3_NGRAM_CACHE_MB=256`, `EXL3_MOE_SHARED_COOP=0`, `EXL3_GEMV_MAX_M=4`.
+  **Crash on load**: `EXL3_ROCM_MOE_PIPE=0`, `EXL3_ROCM_MOE_BPS=1`,
+  `EXL3_ROCM_HALF_MOE_PIPE=0` — gfx1152 reports `DevCtx::num_sms=4` while
+  `MOE_SMS_PER_EXPERT=8`; fix before using those knobs.
+
+## Active job / next steps
+
+- **Running**: a fresh `hy4-scout` subagent (Hy4.1 flash, session
+  `ses_d58e3cb01ffePbrNJbJn7xrZr6`) is benchmarking clean upstream exllamav3 vs
+  our gfx1152 fixes at depths 0, 16K, 64K for PP2048/TG128. Deliverable:
+  `/tmp/opencode/upstream_vs_fixes_bench.md` (+ raw logs in `/tmp/opencode`).
+  Keep repo clean while it runs; do not edit/rebuild the main worktree `.so`.
+- After that completes, launch a **fresh** `hy4-scout` subagent to turn the
+  benchmark result + `/tmp/opencode/hy_profile_report.md` into concrete fixes to
+  close the roofline gap. Then orchestrator implements/verifies/commits.
+
+Ranked levers (from hy profile):
+1. **Mixed MoE decode kernels** (14.85 ms/tok, 426 MB/tok at ~29 GB/s = ~43% roof
+   at boost): `exl3_tiles_u_splitk()` gives U=1 for bits≥4 at T=2 (2–3 dwords/
+   lane in flight) on small 256/512-block grids; deeper k-tile software
+   pipelining / split-K retuning; expected ~5–9 ms/tok = 8–13% decode.
+2. **Prefill MoE occupancy & tiling** (31.8% prefill, 1.83 vs 5.8 TF roof): fix
+   `MOE_SMS_PER_EXPERT`/`num_sms=4` handling, cut VGPR ≤64 for 2 blocks/WGP,
+   add 32/48-row wide tiles for K=2–4 and 64-row for K=5.0 (5.99% of matrices
+   are K=5.0 currently stuck at 16-row in `moe_gemm_rows_pipe`); ~10–15% prefill.
+3. **HC decode load pipelining** (13.05 ms/tok, 17.8%, ~79% roof at boost):
+   `GR_DECODE_UNROLL=5` with 64-thread dot blocks; deeper unroll / 128-thread
+   dots / 32 B loads; ~2–4% decode.
+4. **lm_head K=8** `exl3_tiles_u_single` U=1 (9.03 ms/tok, 509 MB): 1–3% decode.
+5. **Async/device-side MoE tier planning** to remove per-layer `.cpu()` and
+   stash D2H syncs while preserving wide tiles: bounded 5–15% prefill.
+6. **Speculative MTP/draft** (TabbyAPI with draft ~23.5 T/s vs 13.9 target-only;
+   exllamav3 has online confidence calibrator) — biggest system-level win but
+   separate from plain-decode parity.
+
+Dead ends already measured (do not repeat):
+- mixed-K option A grouped launches; `EXL3_MIXED_K=1`; `EXL3_GEMV_MR_M1=0`;
+  LDS/direct GEMV cores; `EXL3_MOE_SHARED_STREAM=0`; `EXL3_MOE_FUSED_ROWS>512`
+  or losing 64-row wide MoE tiles; KV 8-bit at 16K; `EXL3_GRAPHS=1`;
+  `EXL3_ROCM_MOE_INT8=1`/`EXL3_RDNA_OCC_MAX=2` noise defaults.
+- llama.cpp fork dead ends on gfx1152: side-stream small-weight L2 prefetch
+  (−9.1% decode), PLE per-row madvise skipping (−3.4%), dense Q4_0 row-innermost
+  grid, GDN prologue fusion, larger ubatch; FA kv_rows/sparse-KV-tile work not
+  a decode lever here (attention 0.36 ms/tok; QSA union/chunked FLA already
+  present).
+
+Useful llama.cpp fork docs for ideas: `/var/home/fine/gitclones/llama-cpp-860M`
+`bench/results/{DECODE-BUDGET-2026-12-14,PP2048-0-16K-PROFILE-2026-12-15,FUSION-INVENTORY-2026-12-13,GDN-GAP-2026-12-13,MEMORY-BW-SOURCES-2026-12-13,PMU-DRAM-PROFILE-2026-12-20,INFO-SWEEP-2026-12-20,PROFILING-GAPS-2026-12-20,HOST-STAGE-PROFILE-2026-12-20,PLE-ADVISE-iter32-2026-12-20,DECODE-WEIGHT-PREFETCH-iter33-2026-12-20,Q4_0-MMQ-UBATCH-2026-12-20}.md`,
+`bench/docs/{ROOFLINE,PROFILING,METHOD,HARDWARE-gfx1152}.md`,
+`patches/manifest.tsv`, `CHECKLIST.md`, `bench/HANDOFF.md`.
+
+## Build / bench quick reference
+
+- Build inside distrobox:
+  `distrobox enter steambox -- bash -lc 'cd /var/home/fine/AI-slop/exllamav3/exllamav3 && ROCM_HOME=/opt/rocm PATH=/opt/rocm/bin:$PATH MAX_JOBS=8 PYTORCH_ROCM_ARCH=gfx1152 /var/home/fine/AI-slop/exllamav3/venv/bin/python setup.py build_ext --inplace'`
+- Profile harness: `/var/home/fine/AI-slop/exllamav3/venv/bin/python tools/profile_igpu.py MODEL_DIR 2048 128 DEPTH`
+  (`DEPTH` 0 / 16384 / 65536; `EXL3_CACHE_BITS=8` optional q8 KV).
+- Digest: `tools/gen_digest.py [MODEL_DIR] [tokens]`.
+- Trace: `ROCPROFILER_REGISTER_ENABLED=1 /var/home/fine/AI-slop/exllamav3/venv/bin/rocprofv3 --kernel-trace -f csv -o <prefix> -- /var/home/fine/AI-slop/exllamav3/venv/bin/python -u tools/profile_igpu.py MODEL_DIR 32 64`
+  (trace CSV rows are timestamp-sorted; grid fields are workitems).
+- GPU clock ramps 720→3000 MHz; single-pair deltas under ~8% are noise. TabbyAPI
+  on :5000 must be idle; no builds/CPU-heavy work during a measurement; one GPU
+  owner at a time. Saved `.so` backups in `/tmp/opencode`: `exllamav3_ext.tuned.so`
+  (pre-option-B dense/WMMA), `exllamav3_ext.mixedk1.so` (stage 1),
+  `exllamav3_ext.mixedk2.so` (stage 2). Note old `.so` signatures lack the
+  newer Python kwargs; prefer same-build env knob A/B (`EXL3_MIXED_K_FUSED=0`).
