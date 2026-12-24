@@ -46,6 +46,20 @@ near-ties. Report mean/median/max KLD and confident top-1.
   greedy 24-token digest identical; cache-less 192-pos prefill logits mean KLD
   0.00142/median 0.00018, top-1 100% confident; teacher-forced 24-step decode
   logits mean KLD 0.00326/median 0.00025, top-1 100%.
+- Clean upstream (`fd83de62`, before our first commit) vs ours (`1293c14f`,
+  code-identical to `4b159e44`), same build harness, interleaved; report
+  `/tmp/opencode/upstream_vs_fixes_bench.md`:
+  * d0: PP 484.2 → 479.8 T/s (−0.9%, noise), TG128 16.05 → 17.10 T/s (+6.5%,
+    consistent in both pairs).
+  * d16384: PP 399.9 → 403.2 T/s (+0.8%, noise), TG 19.30 → 19.05 T/s (−1.3%,
+    noise).
+  * d65536: PP 375.8 → 373.5 T/s (−0.6%, noise), TG 18.80 → 19.00 T/s (+1.1%,
+    noise; one pair, ~18.5 min warm prefix per run, peak GTT 20.87/24 GB).
+  * Tail-20s sclk ~2890–2950 MHz for all arms; mclk ~1000 MHz. Upstream loads
+    mixed-K correctly via dense fallback. Implication: our committed fixes are
+    now a +6.5% decode-only win at d0 vs clean upstream, with prefill parity
+    (the earlier +21% prefill vs upstream claim is not reproduced in this
+    apples-to-apples run and should be re-checked before citing).
 - Hy4.1 flash profiling report: `/tmp/opencode/hy_profile_report.md`.
   Decode trace (`/tmp/opencode/dec2-trace_kernel_trace.csv`): ~1034 launches/tok,
   92.8% GPU busy, 5.7 ms/tok host gap (7.2%), only 54 kernel names, top 10 =
@@ -88,14 +102,18 @@ near-ties. Report mean/median/max KLD and confident top-1.
 
 ## Active job / next steps
 
-- **Running**: a fresh `hy4-scout` subagent (Hy4.1 flash, session
-  `ses_d58e3cb01ffePbrNJbJn7xrZr6`) is benchmarking clean upstream exllamav3 vs
-  our gfx1152 fixes at depths 0, 16K, 64K for PP2048/TG128. Deliverable:
-  `/tmp/opencode/upstream_vs_fixes_bench.md` (+ raw logs in `/tmp/opencode`).
-  Keep repo clean while it runs; do not edit/rebuild the main worktree `.so`.
-- After that completes, launch a **fresh** `hy4-scout` subagent to turn the
-  benchmark result + `/tmp/opencode/hy_profile_report.md` into concrete fixes to
-  close the roofline gap. Then orchestrator implements/verifies/commits.
+- **Completed**: upstream-vs-fixes benchmark (`/tmp/opencode/upstream_vs_fixes_bench.md`,
+  raw logs/results in `/tmp/opencode`; upstream worktree at
+  `/tmp/opencode/exllav3_upstream`). Repo clean, `.so` untouched.
+- **Running**: fresh `hy4-scout` (Hy4.1 flash) subagent doing read-only
+  fix discovery: turn the benchmark + `/tmp/opencode/hy_profile_report.md` into
+  implementation-ready roofline fixes (mixed MoE decode kernels first, then
+  prefill MoE occupancy/tiling, HC decode, lm_head, async tier planning).
+  Deliverable `/tmp/opencode/roofline_fix_plan.md`. Do not edit/rebuild main
+  worktree `.so` while it runs.
+- After it returns: orchestrator validates the report, picks the first concrete
+  fix, implements/builds in distrobox, runs digest + KLD gates and interleaved
+  A/B, commits with evidence, updates docs/HANDOFF.
 
 Ranked levers (from hy profile):
 1. **Mixed MoE decode kernels** (14.85 ms/tok, 426 MB/tok at ~29 GB/s = ~43% roof
