@@ -7,11 +7,12 @@ attributed to, not a benchmark harness: one shape, one repetition, no warmup
 beyond the prefill itself, and the content of the prompt is irrelevant.
 
 Usage:
-    python tools/profile_igpu.py [model_dir] [pp] [tg]
+    python tools/profile_igpu.py MODEL_DIR [pp] [tg] [depth]   (or set EXL3_MODEL_DIR)
 """
 import os, sys, time
+from pathlib import Path
 
-sys.path.append('/var/home/fine/AI-slop/exllamav3/exllamav3')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 from exllamav3 import Config, Model, Cache, Tokenizer, Generator, Job
 from exllamav3.cache.quant import CacheLayer_quant
@@ -19,7 +20,10 @@ from exllamav3.cache.quant import CacheLayer_quant
 # EXL3_CACHE_BITS=8 (or 6, 4) runs the KV cache quantized instead of FP16
 CACHE_BITS = int(os.environ.get("EXL3_CACHE_BITS", "0"))
 
-MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else '/var/home/fine/AI-slop/exllamav3/models/Qwen4-35B-A3B-EXL3-KFC-3.50bpw'
+MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("EXL3_MODEL_DIR")
+if not MODEL_DIR:
+    print("Usage: python tools/profile_igpu.py MODEL_DIR [pp] [tg] [depth]  (or set EXL3_MODEL_DIR)", file = sys.stderr)
+    sys.exit(1)
 PP = int(sys.argv[2]) if len(sys.argv) > 2 else 2048
 TG = int(sys.argv[3]) if len(sys.argv) > 3 else 128
 DEPTH = int(sys.argv[4]) if len(sys.argv) > 4 else 0

@@ -4,15 +4,19 @@ switches: loads a model, generates a fixed number of greedy tokens from a
 fixed prompt and prints the text, so two runs can be diffed.
 
 Usage:
-    python tools/gen_digest.py [model_dir] [tokens]
+    python tools/gen_digest.py MODEL_DIR [tokens]   (or set EXL3_MODEL_DIR)
 """
-import sys
+import os, sys
+from pathlib import Path
 
-sys.path.append('/var/home/fine/AI-slop/exllamav3/exllamav3')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 from exllamav3 import Config, Model, Cache, Tokenizer, Generator, GreedySampler
 
-MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else '/var/home/fine/AI-slop/exllamav3/models/Qwen4-35B-A3B-EXL3-KFC-3.50bpw'
+MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("EXL3_MODEL_DIR")
+if not MODEL_DIR:
+    print("Usage: python tools/gen_digest.py MODEL_DIR [tokens]  (or set EXL3_MODEL_DIR)", file = sys.stderr)
+    sys.exit(1)
 N = int(sys.argv[2]) if len(sys.argv) > 2 else 24
 SEQ = 2048
 

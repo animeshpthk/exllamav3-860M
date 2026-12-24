@@ -1,8 +1,11 @@
 # Mixed-K expert dispatch in BlockSparseMLP
 
-Status: design note, no code yet. Model motivating it: Qwen4-35B-A3B EXL3-KFC
-3.50bpw, whose experts span six bitrates (2.0/2.5/3.0/3.5/4.0/5.0 across all
-30,720 expert projections).
+Status: design note with measured results. Option A (§ "Result") was rejected;
+option B is implemented and default-on for eligible mixed-K mul1 layers (see
+`doc/gfx1152-profile.md` and `doc/gfx1152-860M.md`). The sections below up to
+"Result" record the original prototype context and design rationale. Model
+motivating it: Qwen4-35B-A3B EXL3-KFC 3.50bpw, whose experts span six bitrates
+(2.0/2.5/3.0/3.5/4.0/5.0 across all 30,720 expert projections).
 
 ## Why it matters today
 

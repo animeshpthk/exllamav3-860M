@@ -1,0 +1,12 @@
+exllamav3-860M
+==============
+
+This repository is a modified fork of ExLlamaV3 by turboderp
+(https://github.com/turboderp-org/exllamav3), Copyright (c) 2025 Turboderp,
+distributed under the MIT License (see LICENSE). Upstream copyright and
+attribution are retained; fork modifications are by animeshpthk.
+
+The gfx1152 / Radeon 860M tuning changes and notes are experimental,
+single-machine measurements provided "as is" without warranty or upstream
+endorsement. See doc/gfx1152-860M.md and doc/gfx1152-profile.md for details
+and known limitations.

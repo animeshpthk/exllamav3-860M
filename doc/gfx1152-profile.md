@@ -82,7 +82,7 @@ Single-run clock variance is +-5 %, so these are exploratory, not a gate.
 Not apples-to-apples: IQ4_XS (~4.25 bpw) vs EXL3 3.5 bpw; llama.cpp rows use
 q8_0 KV, TuneD gpu-first, 27G guard and 5 reps with 95% CI, while the exl3
 numbers are FP16 KV, single runs, no TuneD profile. Decode has no draft model
-in the exl3 arm (TabbyAPI logs with the draft show 23.5 T/s). Both measured
+in the exl3 arm (server logs with a draft model show 23.5 T/s). Both measured
 near depth 0; exl3 at depth is not measured yet.
 
 ## Prefill at 16K depth
@@ -212,8 +212,8 @@ PYTHONPATH`, interleaved order `U,O,O,U` at d0/d16K and `U,O` at d64K.
 | 65536 | 294.1 → 378.4 T/s | +28.7% | 11.90 → 18.70 T/s | +57.1% |
 
 Paired tail-20s sclk ~2.90–2.96 GHz with no bias toward ours; upstream
-reproduced the prior pre-fix baseline (~345/11.7 T/s at d0). Report:
-`/tmp/opencode/upstream_vs_fixes_bench_valid.md`.
+reproduced the prior pre-fix baseline (~345/11.7 T/s at d0), reported in a
+local validation report (not included in this repo).
 
 ### Depth-warmup and roofline corrections
 
@@ -232,8 +232,7 @@ reproduced the prior pre-fix baseline (~345/11.7 T/s at d0). Report:
   supported; realistic MoE prefill gain is ~1.5–3.5% from wide tiles.
 - Ranked deficits: dense non-HC/non-lm_head GEMVs ~16.3 ms/tok / 1007 MB (61%
   roof), mixed MoE gate/up+down ~10.2 ms/tok / 429 MB (42% roof), HC ~8.8 ms /
-  682 MB (76%), `lm_head` ~6.0 ms / 509 MB (83%). Scout plan:
-  `/tmp/opencode/roofline_fix_plan.md`.
+  682 MB (76%), `lm_head` ~6.0 ms / 509 MB (83%). Scout plan: local roofline fix plan (not included in this repo).
 
 ### Fix 1: deeper GEMV k-tile pipeline (`EXL3_GEMV_U_BOOST`)
 
@@ -252,11 +251,12 @@ reproduced the prior pre-fix baseline (~345/11.7 T/s at d0). Report:
 bit-identical. Verified vs baseline build (`1bd65132…`, before this change):
 greedy 24-token digest identical; cache-less 192-position prefill logits KLD
 mean/median/max 0, max abs diff 0; teacher-forced 24-step decode logits KLD 0,
-max abs diff 0; top-1 100%. Build in steambox rebuilt 27 TUs, exit 0, new `.so`
-sha256 `c3e54cc2…` (`build/build_uboost.log`).
+max abs diff 0; top-1 100%. Build in a ROCm container rebuilt 27 TUs, exit 0, new `.so`
+sha256 `c3e54cc2…` (local build log not included in this repo).
 
 Interleaved same-code `.so` swap A/B with a warm steady decode harness
-(`/tmp/opencode/bench_uboost_steady.py`, PP2048/TG128 d0, 16-token warm decode,
+(local warm steady decode harness, not included in this repo; PP2048/TG128 d0,
+16-token warm decode,
 in-process sclk sampling):
 
 | pair | order | base TG128 @ sclk | boost TG128 @ sclk | raw Δ | sclk-normalized Δ |
@@ -299,11 +299,11 @@ two arrival sites. The acquire invalidation must stay on last-arriving warps
 (bypassing it is an L0/L1 coherence hazard on gfx1152); `__ldcg` on vector Cb
 loads is a dead end (4 scalar 32-bit atomic loads per lane).
 
-Build: `build/build_fix2a.log`, `BUILD_EXIT=0`, 3 dependent TUs rebuilt; new `.so`
+Build: local build log (not included in this repo), `BUILD_EXIT=0`, 3 dependent TUs rebuilt; new `.so`
 sha256 `2499f6da2627204460c1e827e1e1cd99586b9ceec04d0c095f11d604f397446a`
-(`/tmp/opencode/exllamav3_ext.fix2a.so`) vs baseline Fix 1 `.so`
+(local rejected-fix `.so`) vs baseline Fix 1 `.so`
 `c3e54cc226a5cc11fd7fc46e99655a60bd8370b38f57aa8343719b2ac61a7297`
-(`/tmp/opencode/fix2a_baseline.so`). Correctness was **bit-exact** in both
+(local baseline `.so`). Correctness was **bit-exact** in both
 implementer and independent verifier runs: greedy 24-token digest identical
 (`0f74b52300a6151f112ee90b71483895153071e889b04222a93fdf2d98af01fa`),
 teacher-forced 24-step decode logits KLD mean/median/max 0 and max abs diff 0
@@ -311,7 +311,8 @@ teacher-forced 24-step decode logits KLD mean/median/max 0 and max abs diff 0
 (top-1 100%, 186/186), no hangs across 8 verifier runs.
 
 Interleaved order-reversed same-code `.so` swap A/B, warm steady decode
-(`/tmp/opencode/bench_uboost_steady.py`, PP2048/TG128 d0, 16-token warm decode,
+(local warm steady decode harness, not included in this repo; PP2048/TG128 d0,
+16-token warm decode,
 sclk 2990–3000 MHz, mclk 1000 MHz; ±5% single-run clock/thermal noise caveat,
 sclk ramps 720→3000 MHz; PP2048 is unaffected by this decode-only change):
 
@@ -341,19 +342,16 @@ clock/thermal dominance. No VGPR or scratch regressions in other
 gain AND no ≥5% clock-normalized down-kernel reduction). The ISA-level removal of
 `buffer_gl*_inv` on 88.9% of arrivals yields no measurable wall time here (the
 waitcnt drain likely already overlaps the epilogue tail). Change fully reverted to
-HEAD `4cb1283b`, rebuilt in steambox (`build/build_revert_fix2a.log`,
+HEAD `4cb1283b`, rebuilt in a ROCm container (local build log not included in this repo,
 `BUILD_EXIT=0`), installed `.so` back to baseline `c3e54cc2…` byte-identical to
-`/tmp/opencode/fix2a_baseline.so`, and greedy digest `0f74b523…` reproduced.
-Reports: `/tmp/opencode/scout-fix2-moe-down.md`,
-`/tmp/opencode/impl-fix2a-moe-down-fence.md`,
-`/tmp/opencode/verify-fix2a-moe-down-fence.md`,
-`/tmp/opencode/impl-revert-fix2a.md`.
+local baseline `.so`, and greedy digest `0f74b523…` reproduced.
+Local scout, implementer and verifier reports are not included in this repo.
 
 ## Stability Fix S1: safe MoE group width / co-residency clamp (2026-12-24)
 
-Audit `/tmp/opencode/scout-stability-memory-audit.md` (§2.1, §5 Fix S1, §8 Q2);
-implementer `/tmp/opencode/impl-s1-moe-group-width.md`, verifier
-`/tmp/opencode/verify-s1-moe-group-width.md` (**ACCEPT**). Files:
+Local stability/memory audit (§2.1, §5 Fix S1, §8 Q2) and independent
+implementer / verifier reports (**ACCEPT**; reports not included in this repo).
+Files:
 `exllamav3/exllamav3_ext/quant/exl3_moe.cu`,
 `exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu`.
 
@@ -380,12 +378,13 @@ moved to new `EXL3_ROCM_MOE_DEC_GROUP` (`-1` auto / `0` off / `1` on); legacy ex
 `EXL3_ROCM_MOE_GROUP="0"/"1"` decode mapping retained, width `>= 2` now affects prefill
 only. See `doc/env_vars.md`.
 
-**Build / hashes:** steambox incremental build `build/build_s1.log`, `BUILD_EXIT = 0`,
+**Build / hashes:** ROCm container incremental build (local build log not
+included in this repo), `BUILD_EXIT = 0`,
 14 pre-existing cosmetic warnings (12 `nodiscard hipError_t`, 2 `_POSIX_C_SOURCE` /
 `_XOPEN_SOURCE` redefinition; clean-build count was 24 in the audit — S2 warning cleanup
-below reduces the 24-warning plan-site set to 0). Baseline `.so` `c3e54cc2…` (`/tmp/opencode/s1_baseline.so`) → new
+below reduces the 24-warning plan-site set to 0). Baseline `.so` `c3e54cc2…` (local baseline `.so`) → new
 installed `.so` `e47f0a72cd53d1400038e7e1e4cb72f531b37bdb1ed5c25161b61c40a7fe32e0`
-(`/tmp/opencode/exllamav3_ext.s1.so`).
+(local new `.so`).
 
 **Correctness / stability:** default `grid(8,1,1)` unchanged; 2 interleaved digest pairs
 byte-identical (`0f74b523…`); cache-less 192-pos prefill and teacher-forced 24-step decode
@@ -405,15 +404,15 @@ unblocked diagnostic geometries unmeasured; legacy `EXL3_ROCM_MOE_GROUP=1` now a
 prefill width 1 (`max_conc=8`, `grid(1,1,8)`) with unmeasured prefill throughput. Audit
 follow-ups **S3a** (`EXL3_EXPANDABLE_SEGMENTS=1` gfx1152 default — **REJECTED**,
 see below; opt-in only) and **S3b** (graceful OOM messages / final-failure cleanup —
-**ACCEPTED**, see below) are resolved. Speed work from
-`/tmp/opencode/roofline_fix_plan.md` is deferred.
+**ACCEPTED**, see below) are resolved. Speed work from the local roofline
+fix plan (not included in this repo) is deferred.
 
 ## Stability Fix S2: compiler warning cleanup (2026-12-24)
 
-Audit `/tmp/opencode/scout-stability-memory-audit.md` (§3, §5 Fix S2); implementer
-`/tmp/opencode/impl-s2-warnings.md`, verifier `/tmp/opencode/verify-s2-warnings.md`
-(**ACCEPT**). Diff: 5 files, 9+/5−, diagnostic-only (no arithmetic, kernel, launch,
-env-knob or error-handling logic change; host `.text` size identical at 7,998,579 B).
+Local stability/memory audit (§3, §5 Fix S2) and independent implementer /
+verifier reports (**ACCEPT**; reports not included in this repo). Diff: 5
+files, 9+/5−, diagnostic-only (no arithmetic, kernel, launch, env-knob or
+error-handling logic change; host `.text` size identical at 7,998,579 B).
 
 **Mechanism / flag scope:**
 - `(void)` casts on 4 deliberate HIP error-consumption / OOM-cleanup calls:
@@ -430,29 +429,30 @@ env-knob or error-handling logic change; host `.text` size identical at 7,998,57
   diagnostics (and remove the four `(void)` casts to restore the `nodiscard` warnings).
   No new env vars; generated code and runtime knobs unchanged.
 
-**Warning counts:** plan-site incremental 3-TU build `build/build_revert_fix2a.log` →
-`build/build_s2.log`: **24 → 0** (6 `util_hip.cuh:106 hipGetLastError()` +
+**Warning counts:** plan-site incremental 3-TU build (local build logs not
+included in this repo): **24 → 0** (6 `util_hip.cuh:106 hipGetLastError()` +
   2 each `exl3_{mgemv,gemv,gemv_multirow}_rdna.hip hipFree(p)` = 12 `nodiscard
   hipError_t`; 6 + 6 `pyconfig.h:1877/_POSIX_C_SOURCE` and `:1898/_XOPEN_SOURCE`
   `-Wmacro-redefined`; each TU emits 4 warnings twice for gfx1152 + host).
-  `build/build_s2.log` has 3/3 hipcc lines with `-Wno-macro-redefined`, no `error:`,
+  the local build log has 3/3 hipcc lines with `-Wno-macro-redefined`, no `error:`,
   zero `warning:`. The 159-TU dependent recompile triggered by `util.cuh`
-  (`/tmp/opencode/s2_full_recompile_after.log`) has **125 residual warnings, all
+  (local dependent recompile log, not included in this repo) has **125 residual
+  warnings, all
   pre-existing/upstream/external**: 76 `hipError_t` nodiscard in other `.cu` files,
   42 from external `/opt/rocm/include/hipblaslt/hipblaslt_e5m3.h` (24 strict-aliasing
   + 18 unused-but-set), 6 GCC-compiled `libtorch/*_hip.cpp` `pyconfig.h` macro
   collisions (outside `hip_cflags`), 1 `-Wunused-result`; **0 at S2 sites, 0
-  `-Wmacro-redefined`**. Pre-edit full clean build (`/tmp/opencode/s2_pre_warnings.log`,
-  192 `.o`) had 802 warnings; not rerun post-edit (159-TU dependent recompile covers
+  `-Wmacro-redefined`**. Pre-edit full clean build (local build log, not
+  included in this repo; 192 `.o`) had 802 warnings; not rerun post-edit (159-TU dependent recompile covers
   all `util.cuh` dependents). `BUILD_EXIT=0` (echo outside `tee` pipeline; corroborated
   by 3/3 compile lines and final linked `.so`).
 
-**Build / hashes:** steambox `setup.py build_ext --inplace` (`ROCM_HOME=/opt/rocm`,
+**Build / hashes:** ROCm container `setup.py build_ext --inplace` (`ROCM_HOME=/opt/rocm`,
 `MAX_JOBS=8`, `PYTORCH_ROCM_ARCH=gfx1152`). Baseline S1 `.so`
 `e47f0a72cd53d1400038e7e1e4cb72f531b37bdb1ed5c25161b61c40a7fe32e0`
-(`/tmp/opencode/s2_baseline.so`) → new installed `.so`
+(local baseline `.so`) → new installed `.so`
 `6e4599657754d13903453ba0e13fbeeecb998ef57e77a86cb36c086db18703f5`
-(`/tmp/opencode/exllamav3_ext.s2.so`, `/tmp/opencode/s2_new.so`). `.so` sha changes
+(local new `.so`). `.so` sha changes
 from build metadata despite identical host `.text`.
 
 **Correctness (no perf benchmark — warning-only, no speed change expected or claimed):**
@@ -468,7 +468,7 @@ and S3b (graceful OOM messages + final-failure cleanup, accepted) follow below.
 
 ## Stability Fix S3a (REJECTED): `EXL3_EXPANDABLE_SEGMENTS=1` as gfx1152 default (2026-12-24)
 
-Verifier `/tmp/opencode/verify-s3a-expandable-segments.md` (**REJECT**; no source
+Independent verifier (**REJECT**; local report not included in this repo; no source
 change, `EXL3_EXPANDABLE_SEGMENTS` stays default `0` on ROCm/gfx1152, retained as
 an opt-in long-context capacity lever). Same-build env-knob A/B, installed `.so`
 `6e459965…` unchanged, TabbyAPI idle, one GPU job at a time.
@@ -502,9 +502,8 @@ flip the default. Advertise `=1` only as an opt-in trade-off with both caveats
 
 ## Stability Fix S3b (ACCEPTED): actionable OOM errors + final-failure cleanup (2026-12-24)
 
-Implementer `/tmp/opencode/impl-s3b-oom-errors.md`, verifier
-`/tmp/opencode/verify-s3b-oom-errors.md` (**ACCEPT**). Python-only, 9 files,
-320 insertions / 17 deletions, **no `.so` change** (`6e459965…` unchanged; no
+Independent implementer and verifier reports (**ACCEPT**; not included in
+this repo). Python-only, 9 files, 320 insertions / 17 deletions, **no `.so` change** (`6e459965…` unchanged; no
 rebuild, `py_compile` OK; no new env vars, no compile gate, no success-path GPU
 sync). Files: `exllamav3/util/memory.py` (`is_oom_error`,
 `format_device_headroom`, `oom_error`, `oom_context`, `CACHE_OOM_HINTS`,

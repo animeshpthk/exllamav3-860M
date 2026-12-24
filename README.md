@@ -3,6 +3,19 @@
   <img src="doc/logo.png" width="640" alt="Llama 3.1 8B Instruct quantization benchmark across bits per weight">
 </p>
 
+> [!NOTE]
+> **`exllamav3-860M`** is a modified fork of [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3)
+> targeting **AMD Radeon 860M / gfx1152** (Krackan, 8 CU / 4 WGP, 22.35 GiB shared GTT, ROCm 10.2).
+> It adds gfx1152 WMMA routing, mixed-K fused MoE kernels, a deeper GEMV pipeline,
+> MoE concurrency clamps and actionable OOM diagnostics. Experimental tuning notes
+> are provided as-is from a single machine: no fp16 reference quality gate, recorded
+> negative results, and speed tuning deferred on this branch's last state; there is
+> no upstream endorsement or warranty. Licensed under MIT, with upstream copyright
+> and attribution retained (see `LICENSE`).
+>
+> See the [exllamav3-860M fork notes](doc/gfx1152-860M.md) and
+> [gfx1152 profile history](doc/gfx1152-profile.md).
+
 [Installation](#installation) · [Supported models](#architecture-support) · [Examples](#examples) · [Quantization](#exl3-quantization) · [Community](#community)
 
 ExLlamaV3 is an inference library for running local LLMs on modern consumer GPUs (NVIDIA with CUDA, AMD with ROCm), with flexible quantization and parallel inference.

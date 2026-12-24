@@ -18,3 +18,25 @@ exllamav3/exllamav3_ext/**/hip_*
 
 # per-machine test model registry overrides (tests/testlib/models.py)
 tests/models.local.yaml
+
+# local agent/orchestration files (private to the tuning workspace)
+.opencode/
+AGENTS.md
+
+# local profiler output and build/benchmark scratch
+.rocprofv3/
+*.log
+*.csv
+
+# local models, weights and checkpoints (never commit)
+/models/
+*.safetensors
+*.gguf
+*.pt
+*.pth
+
+# local environment / secrets
+.env
+.env.*
+*.pem
+*.key
