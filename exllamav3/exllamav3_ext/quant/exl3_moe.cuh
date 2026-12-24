@@ -49,7 +49,10 @@ void exl3_moe
     const int count_lo,
     const int count_hi,
     const int m_tile,
-    const c10::optional<at::Tensor>& order      // (num_active,) int32 processing order, or none (index order)
+    const c10::optional<at::Tensor>& order,     // (num_active,) int32 processing order, or none (index order)
+    const c10::optional<at::Tensor>& K_gate_experts,   // (num_experts,) int32 half-bit K codes, or none
+    const c10::optional<at::Tensor>& K_up_experts,
+    const c10::optional<at::Tensor>& K_down_experts
 );
 
 void exl3_moe_gather

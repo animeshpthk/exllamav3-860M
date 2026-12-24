@@ -158,5 +158,7 @@ void exl3_rocm_moe_decode
     double act_limit,
     double act_limit2,
     int64_t min_expert,
-    int64_t max_expert
+    int64_t max_expert,
+    const c10::optional<at::Tensor>& K_gu_codes = c10::nullopt,
+    const c10::optional<at::Tensor>& K_d_codes = c10::nullopt
 );

@@ -394,7 +394,10 @@ void exl3_moe
     const int count_lo,
     const int count_hi,
     const int m_tile,
-    const c10::optional<at::Tensor>& order
+    const c10::optional<at::Tensor>& order,
+    const c10::optional<at::Tensor>& K_gate_experts,
+    const c10::optional<at::Tensor>& K_up_experts,
+    const c10::optional<at::Tensor>& K_down_experts
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(hidden_state.device());
@@ -440,6 +443,28 @@ void exl3_moe
     TORCH_CHECK(expert_count.size(0) >= 1, "exl3_moe: expert_count must hold num_experts + 1 bins");
     size_t num_experts = expert_count.size(0) - 1;
 
+    // Per-expert K codes (half-bit units, see bits_k.cuh): all three tables or none. They are read
+    // inside the kernel per expert run by the runtime-switch (t_bits == 0) instances
+    const bool per_expert_K = K_gate_experts.has_value();
+    TORCH_CHECK(K_up_experts.has_value() == per_expert_K && K_down_experts.has_value() == per_expert_K,
+                "exl3_moe: provide all three per-expert K tables or none");
+    void* _K_gate_experts = nullptr;
+    void* _K_up_experts = nullptr;
+    void* _K_down_experts = nullptr;
+    if (per_expert_K)
+    {
+        for (const at::Tensor* t : { &K_gate_experts.value(), &K_up_experts.value(), &K_down_experts.value() })
+        {
+            TORCH_CHECK_DTYPE(*t, kInt);
+            TORCH_CHECK(t->dim() == 1 && t->is_contiguous() && t->device() == hidden_state.device() &&
+                        t->size(0) == (int64_t) num_experts,
+                        "exl3_moe: per-expert K tables must be contiguous int32 of num_experts on the layer's device");
+        }
+        _K_gate_experts = K_gate_experts.value().data_ptr();
+        _K_up_experts = K_up_experts.value().data_ptr();
+        _K_down_experts = K_down_experts.value().data_ptr();
+    }
+
     TORCH_CHECK_DTYPE(token_sorted, kLong);
     TORCH_CHECK_DIM(token_sorted, 1);
     TORCH_CHECK_SHAPES_FULL(token_sorted, weight_sorted);
@@ -478,7 +503,7 @@ void exl3_moe
                 "exl3_moe: half-integer bitrates require the mul1 codebook");
     int K = 0;
     bool half_k = false;
-    if (K2_gate == K2_up && K2_up == K2_down)
+    if (!per_expert_K && K2_gate == K2_up && K2_up == K2_down)
     {
         K = K2_gate / 2;
         half_k = (K2_gate % 2) != 0;
@@ -490,10 +515,15 @@ void exl3_moe
     const auto valid_k2 = [] (int k2) { return (k2 % 2 == 0) || (k2 == 3 || k2 == 5 || k2 == 7); };
     const bool any_half = (K2_gate | K2_up | K2_down) & 1;
     const bool pipe_half = half_k && gate_mul1 && K >= 1 && K <= 3 && moe_pipe_enabled() && moe_half_pipe_enabled();
-    const bool pipe_mixed_half = !half_k && any_half && gate_mul1 &&
+    const bool pipe_mixed_half = !per_expert_K && !half_k && any_half && gate_mul1 &&
         valid_k2(K2_gate) && valid_k2(K2_up) && valid_k2(K2_down) &&
         moe_pipe_enabled() && moe_half_pipe_enabled();
-    const bool pipe = (moe_pipe_enabled() && !any_half) || pipe_half || pipe_mixed_half;
+    // Per-expert tables always take the runtime-switch (K = 0) pipelined instance: cb2 covers
+    // integer and half rates with wide row tiles, cb1 covers integer rates only (the Python side
+    // validates the codes before building the tables)
+    const bool pipe_tables = per_expert_K && moe_pipe_enabled() &&
+        ((cb_idx == 1 && moe_half_pipe_enabled()) || cb_idx == 0);
+    const bool pipe = (moe_pipe_enabled() && !any_half) || pipe_half || pipe_mixed_half || pipe_tables;
 #endif
 
     TORCH_CHECK_DIM(gate_ptrs_trellis, 1);
@@ -663,6 +693,9 @@ void exl3_moe
             (void*) &K2_gate,
             (void*) &K2_up,
             (void*) &K2_down,
+            &_K_gate_experts,
+            &_K_up_experts,
+            &_K_down_experts,
             (void*) &locks,
             &_output_scratch,
             &_fused_base,
@@ -753,6 +786,9 @@ void exl3_moe
         (void*) &K2_gate,
         (void*) &K2_up,
         (void*) &K2_down,
+        &_K_gate_experts,
+        &_K_up_experts,
+        &_K_down_experts,
         (void*) &locks,
         &_output_scratch,
         &_fused_base,

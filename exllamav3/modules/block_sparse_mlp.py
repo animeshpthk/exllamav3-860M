@@ -710,6 +710,36 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # activations other than silu/gelu (or gateless relu2/clamped_relu2), or trimmed (padded) down
         # projections; configurations with any of those run every batch size through the dense
         # per-expert path, which handles all of them (gpt-oss)
+        # Mixed-K option B: per-expert K inside one fused launch (ROCm runtime-switch kernels).
+        # Needs a uniform codebook across gate/up/down (the fused kernel decodes all with one
+        # instantiation), supported activations, no biases, and every expert's bitrate must be a
+        # code the runtime switch dispatches (integer 1..8, or half 1.5/2.5/3.5 on mul1).
+        mixed_k_fused = False
+        if self.is_quantized and not uniform_k and torch.version.hip and \
+                not self.config.infer_params.no_reconstruct and \
+                os.environ.get("EXL3_ROCM_MOE_DECODE", "1") != "0" and \
+                os.environ.get("EXL3_MIXED_K_FUSED", "1") != "0":
+            proj_linears = self.gates + self.ups + self.downs
+            cb = (proj_linears[0].inner.mcg, proj_linears[0].inner.mul1)
+            # The ROCm mixed-K decode kernels are instantiated for the mul1 codebook (cb == 2);
+            # mixed mcg layers stay on the dense path
+            cb_ok = cb == (False, True) and all(
+                (l.inner.mcg, l.inner.mul1) == cb for l in proj_linears)
+            k_ok = cb_ok and all(
+                (int(round(float(l.inner.K) * 2)) % 2 == 0 and 2 <= int(round(float(l.inner.K) * 2)) <= 16) or
+                (int(round(float(l.inner.K) * 2)) in (3, 5, 7) and cb[1])
+                for l in proj_linears
+            )
+            act_ok = (self.activation_fn in ("silu", "gelu", "swiglu_softcap") if self.gated
+                      else self.activation_fn in ("relu2", "clamped_relu2"))
+            dims_ok = all(l.in_features % 128 == 0 and l.out_features % 128 == 0 for l in proj_linears)
+            mixed_k_fused = k_ok and act_ok and dims_ok and \
+                all(l.inner.bias is None for l in proj_linears) and \
+                all(not l.trim_padded_out or l.out_features == l.out_features_unpadded for l in self.downs)
+        self.mixed_k_fused = mixed_k_fused
+
+        # Diagnostic knob: EXL3_MIXED_K_FUSED=0 leaves mixed-K layers on the dense per-expert
+        # path for A/B measurements
         self.support_quant_paths = (
             uniform_k and
             (self.activation_fn in ("silu", "gelu", "swiglu_softcap") if self.gated
@@ -726,7 +756,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             has = [l.inner.bias is not None for l in ls]
             return all(has) or not any(has)
         self.support_bc_bszn = (
-            uniform_k and
+            (uniform_k or self.mixed_k_fused) and
             (self.activation_fn in ("silu", "gelu", "swiglu_oai", "swiglu_softcap") if self.gated
              else self.activation_fn in ("relu2", "clamped_relu2")) and
             _uniform_bias(self.gates) and _uniform_bias(self.ups) and _uniform_bias(self.downs) and
@@ -736,10 +766,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Make fused modules (only used by the quantized fast paths). Gateless experts have no
         # gate MultiLinear; the up module doubles as a placeholder wherever the fast paths want
         # gate pointer tables (never dereferenced, the gate GEMMs are skipped)
-        if (self.support_quant_paths or self.support_bc_bszn) and not self.config.infer_params.no_reconstruct:
-            self.multi_gate = MultiLinear(self.device, self.gates, allow_bias = True) if self.gated else None
-            self.multi_up = MultiLinear(self.device, self.ups, allow_bias = True)
-            self.multi_down = MultiLinear(self.device, self.downs, allow_bias = True)
+        if (self.support_quant_paths or self.support_bc_bszn or self.mixed_k_fused) and not self.config.infer_params.no_reconstruct:
+            self.multi_gate = MultiLinear(self.device, self.gates, allow_bias = True, allow_mixed_k = True) if self.gated else None
+            self.multi_up = MultiLinear(self.device, self.ups, allow_bias = True, allow_mixed_k = True)
+            self.multi_down = MultiLinear(self.device, self.downs, allow_bias = True, allow_mixed_k = True)
 
             # Enable fully fused kernel if possible (uniform mcg or mul1 codebook across gate/up/down,
             # and an activation the fused kernel implements)
@@ -750,7 +780,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             )
             self.support_fused = (
                 cbs[0] == cbs[1] == cbs[2] and cbs[0] in ((True, False), (False, True)) and
-                self.support_quant_paths
+                (self.support_quant_paths or self.mixed_k_fused)
             )
 
         # Per-pair MultiLinears for the mixed-K fused tier: one (gate, up, down) bundle per
@@ -938,6 +968,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 act_softcap = self.activation_fn == "swiglu_softcap",
                 act_limit2 = self.act_limit2,
                 act_clamped_relu2 = self.activation_fn == "clamped_relu2",
+                gate_K_codes = multi_gate.K_dec,
+                up_K_codes = self.multi_up.K_dec,
+                down_K_codes = self.multi_down.K_dec,
             )
 
             # Larger buffers for fused path, if supported. Wide row tiles (32 / 64 rows, separate
@@ -1423,7 +1456,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
     def _bszn_max(self) -> int:
         # Rows that take the fused decode kernels
-        return min(DECODE_MAX_BSZ, self._bszn_cap())
+        n = min(DECODE_MAX_BSZ, self._bszn_cap())
+        if getattr(self, "mixed_k_fused", False):
+            # The RDNA fused decode S = bsz * top_k <= 64 (gated: n_proj * S <= 128)
+            n = min(n, 64 // max(self.num_experts_per_tok, 1))
+        return n
 
     def _bc_route_arm(self) -> bool:
         """Whether a decode-sized step of this layer is nothing but its router and the fused decode kernels,
@@ -1888,7 +1925,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         self.act_limit2,
                         num_active,
                         fused_scratch, fused_base,
-                        count_lo, count_hi, m_tile, order
+                        count_lo, count_hi, m_tile, order,
+                        multi_gate.K2, self.multi_up.K2, self.multi_down.K2
                     )
 
                 def run_fused_group(g):
@@ -1927,7 +1965,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         self.act_limit2,
                         -1,
                         fused_scratch, tables[0][exd],
-                        1, self.fused_rows, 16, None
+                        1, self.fused_rows, 16, None,
+                        None, None, None
                     )
                 # num_active -1 = unknown (all fused), kernel launches at max concurrency
                 if fused_ok and (expert_count_list is None or fused_total > 0):

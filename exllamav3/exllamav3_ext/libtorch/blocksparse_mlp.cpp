@@ -204,6 +204,7 @@ void BC_BlockSparseMLP::run_bszN_impl
     cudaEvent_t sh_ready_ev
 )
 {
+    TORCH_CHECK(!mixed_K, "BC_BlockSparseMLP: per-expert K decode requires the ROCm fused decode kernels");
     exl3_moe_coop_run(coop_p, coop_K_gu, coop_K_d, coop_cb, y, selected_experts, routing_weights, sh_o, sh_ready_ev);
 }
 
@@ -333,7 +334,9 @@ bool BC_BlockSparseMLP::run_bszN_rdna
     const int n_proj = gated ? 2 : 1;
     if (y.size(-1) > Hi || !y.is_contiguous() || !selected_experts.is_contiguous() || !routing_weights.is_contiguous()) return false;
     if (selected_experts.scalar_type() != at::kLong || routing_weights.scalar_type() != at::kHalf) return false;
-    if (!exl3_rocm_moe_decode_fits(S, Hi, I, Ho, rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, gated)) return false;
+    const int fit_K_gu = rdna_mixed_K ? 2 : rdna_K_gu;
+    const int fit_K_d = rdna_mixed_K ? 2 : rdna_K_d;
+    if (!exl3_rocm_moe_decode_fits(S, Hi, I, Ho, fit_K_gu, rdna_cb, fit_K_d, rdna_cb, gated)) return false;
     if (yh2.numel() < (int64_t) n_proj * S * Hi || interm_gu.numel() < (int64_t) n_proj * S * I
         || interm_a2.numel() < (int64_t) S * I || out_d2.numel() < (int64_t) S * Ho) return false;
 
@@ -349,7 +352,9 @@ bool BC_BlockSparseMLP::run_bszN_rdna
         yh2, interm_gu, interm_a2, out_d2, dst,
         rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb,
         rdna_act, gated, act_limit, act_limit2,
-        min_expert, max_expert
+        min_expert, max_expert,
+        rdna_mixed_K ? c10::optional<at::Tensor>(rdna_gu_K) : c10::optional<at::Tensor>(),
+        rdna_mixed_K ? c10::optional<at::Tensor>(rdna_d_K) : c10::optional<at::Tensor>()
     );
 
     if (sh_o)
@@ -437,7 +442,10 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
     bool _sh_coop,
     bool _act_softcap,
     float _act_limit2,
-    bool _act_clamped_relu2
+    bool _act_clamped_relu2,
+    c10::optional<at::Tensor> _gate_K_codes,
+    c10::optional<at::Tensor> _up_K_codes,
+    c10::optional<at::Tensor> _down_K_codes
 ) :
         yh2                 (std::move(_yh2)),
         yh                  (std::move(_yh)),
@@ -492,6 +500,9 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
         gate_bias_ptrs      (std::move(_gate_bias_ptrs)),
         up_bias_ptrs        (std::move(_up_bias_ptrs)),
         down_bias_ptrs      (std::move(_down_bias_ptrs)),
+        gate_K_codes        (std::move(_gate_K_codes)),
+        up_K_codes          (std::move(_up_K_codes)),
+        down_K_codes        (std::move(_down_K_codes)),
         out_bszn            (std::move(_out_bszn))
 {
     // Non-gated experts (NemotronH): python passes an empty gates vector (the gate pointer
@@ -502,7 +513,32 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
     TORCH_CHECK(gate_mcg == up_mcg && up_mcg == down_mcg && gate_mul1 == up_mul1 && up_mul1 == down_mul1,
                 "BC_BlockSparseMLP: gate/up/down must share a codebook");
     TORCH_CHECK(!shared_gate || shared_experts, "BC_BlockSparseMLP: shared gate without shared experts");
-    TORCH_CHECK(!gated || gate_K == up_K, "BC_BlockSparseMLP: gate and up must share a bit width");
+    mixed_K = gate_K_codes.has_value() || up_K_codes.has_value() || down_K_codes.has_value();
+    TORCH_CHECK(gate_K_codes.has_value() == mixed_K && up_K_codes.has_value() == mixed_K &&
+                down_K_codes.has_value() == mixed_K,
+                "BC_BlockSparseMLP: provide all per-expert K code tables or none");
+    TORCH_CHECK(mixed_K || !gated || gate_K == up_K, "BC_BlockSparseMLP: gate and up must share a bit width");
+    if (mixed_K)
+    {
+        for (const auto* t : { &gate_K_codes.value(), &up_K_codes.value(), &down_K_codes.value() })
+        {
+            TORCH_CHECK(t->scalar_type() == at::kInt && t->is_contiguous() && t->dim() == 1 &&
+                        t->size(0) == up_ptrs_trellis.size(0) && t->device() == yh.device(),
+                        "BC_BlockSparseMLP: per-expert K codes must be contiguous int32 [E] on the module device");
+            at::Tensor tc = t->cpu();
+            const int32_t* c = tc.data_ptr<int32_t>();
+            for (int64_t i = 0; i < tc.numel(); ++i)
+            {
+                const int kc = c[i];
+                const bool ok = (kc >= 1 && kc <= 8) ||
+                                ((kc == 17 || kc == 18 || kc == 19) && up_mul1);  // EXL3_HALF_BITS(1..3)
+                TORCH_CHECK(ok, "BC_BlockSparseMLP: unsupported per-expert K code ", kc);
+            }
+        }
+#if !defined(USE_ROCM)
+        TORCH_CHECK(false, "BC_BlockSparseMLP: per-expert K codes are only supported by the ROCm fused decode kernels");
+#endif
+    }
     TORCH_CHECK(coop_ctr.scalar_type() == at::kInt && coop_ctr.numel() >=
                 exl3_moe_coop_ctr_len(interm_u.size(0), out_bszn.size(0), interm_u.size(-1), out_d.size(-1)),
                 "BC_BlockSparseMLP: counter scratch too small");
@@ -536,7 +572,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
             up_ptrs_trellis, up_ptrs_suh, up_ptrs_svh,
             down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
             gate_bias_ptrs, up_bias_ptrs, down_bias_ptrs,
-            gate_K, up_K, down_K,
+            mixed_K ? 1.0f : gate_K, mixed_K ? 1.0f : up_K, mixed_K ? 1.0f : down_K,
             up_mcg, up_mul1,
             act, act_limit, act_limit2, gated,
             yh, had_u, interm_g, interm_u, interm_a, out_d, coop_ctr, out_bszn,
@@ -548,17 +584,6 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
 
 #if defined(USE_ROCM)
     {
-        // Bit width code of the RDNA GEMVs: integer K, or EXL3_HALF_BITS(k) for a k + 0.5 mul1 rate; 0 = none
-        auto kcode = [&] (float K) -> int
-        {
-            const int k = (int) K;
-            if ((float) k == K) return k;
-            if (up_mul1 && K - (float) k == 0.5f && k >= 1 && k <= 3 && exl3_rocm_half_gemv_enabled())
-                return EXL3_HALF_BITS(k);
-            return 0;
-        };
-        rdna_K_gu = kcode(up_K);
-        rdna_K_d = kcode(down_K);
         rdna_cb = up_mul1 ? 2 : up_mcg ? 1 : 0;
         rdna_act = act_softcap ? MOE_COOP_ACT_SOFTCAP :
                    act_clamped_relu2 ? MOE_COOP_ACT_CLAMPED_RELU2 :
@@ -568,10 +593,36 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
                    MOE_COOP_ACT_SILU;
         // EXL3_ROCM_MOE_DECODE=0 keeps run_bszN on the kernels above
         const char* env = std::getenv("EXL3_ROCM_MOE_DECODE");
-        rdna_moe = !(env && env[0] == '0')
-            && rdna_K_gu && rdna_K_d
-            && interm_gu.scalar_type() == at::kHalf && interm_a2.scalar_type() == at::kHalf
-            && out_d2.scalar_type() == at::kFloat;
+        const bool dtype_ok = interm_gu.scalar_type() == at::kHalf && interm_a2.scalar_type() == at::kHalf &&
+                              out_d2.scalar_type() == at::kFloat;
+        if (mixed_K)
+        {
+            // Per-expert K: the mul1 (cb == 2) mixed decode kernels carry every bit width in one
+            // kernel and read each expert's code from the table
+            rdna_mixed_K = true;
+            rdna_moe = !(env && env[0] == '0') && rdna_cb == 2 && dtype_ok;
+            if (rdna_moe)
+            {
+                rdna_gu_K = gated ? at::cat({gate_K_codes.value(), up_K_codes.value()}).contiguous()
+                                  : up_K_codes.value().contiguous();
+                rdna_d_K = down_K_codes.value().contiguous();
+            }
+        }
+        else
+        {
+            // Bit width code of the RDNA GEMVs: integer K, or EXL3_HALF_BITS(k) for a k + 0.5 mul1 rate; 0 = none
+            auto kcode = [&] (float K) -> int
+            {
+                const int k = (int) K;
+                if ((float) k == K) return k;
+                if (up_mul1 && K - (float) k == 0.5f && k >= 1 && k <= 3 && exl3_rocm_half_gemv_enabled())
+                    return EXL3_HALF_BITS(k);
+                return 0;
+            };
+            rdna_K_gu = kcode(up_K);
+            rdna_K_d = kcode(down_K);
+            rdna_moe = !(env && env[0] == '0') && rdna_K_gu && rdna_K_d && dtype_ok;
+        }
         if (rdna_moe)
         {
             if (gated)

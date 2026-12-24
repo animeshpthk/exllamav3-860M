@@ -9,6 +9,7 @@ class MultiLinear:
         device: torch.Device,
         linears: list[Linear],
         allow_bias: bool = False,
+        allow_mixed_k: bool = False,
     ):
         self.device = device
         self.linears = linears
@@ -24,7 +25,8 @@ class MultiLinear:
         self.in_features = linears[0].in_features
         self.out_features = linears[0].out_features
         self.K = linears[0].inner.K
-        assert all(l.inner.K == self.K for l in linears)
+        self.mixed_K = any(l.inner.K != self.K for l in linears[1:])
+        assert allow_mixed_k or not self.mixed_K, "MultiLinear: all linears must share a bitrate"
         assert all(l.in_features == self.in_features for l in linears)
         assert all(l.out_features == self.out_features for l in linears)
 
@@ -36,6 +38,25 @@ class MultiLinear:
         assert all(l.inner.mcg == self.mcg for l in linears[1:])
         self.mul1 = linears[0].inner.mul1
         assert all(l.inner.mul1 == self.mul1 for l in linears[1:])
+
+        # Per-expert K codes in half-bit units (2 * K + half, see bits_k.cuh) for the runtime-switch
+        # fused kernels; None when every linear shares one bitrate (the launch-wide scalar path)
+        self.K2 = None
+        self.K_dec = None
+        if self.mixed_K:
+            codes = []
+            dec = []
+            for l in linears:
+                k2 = int(round(float(l.inner.K) * 2))
+                ok = (k2 % 2 == 0 and 2 <= k2 <= 16) or (k2 in (3, 5, 7) and self.mul1)
+                assert ok, f"MultiLinear: unsupported bitrate {l.inner.K} for mixed-K dispatch"
+                codes.append(k2)
+                kf = float(l.inner.K)
+                ki = int(kf)
+                # Decode GEMV code: integer K, or 16 + k for k + 0.5 (EXL3_HALF_BITS)
+                dec.append(ki if kf == ki else 16 + ki)
+            self.K2 = torch.tensor(codes, dtype = torch.int32, device = device)
+            self.K_dec = torch.tensor(dec, dtype = torch.int32, device = device)
 
     def q_cb(self):
         return self.mcg, self.mul1

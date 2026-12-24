@@ -2560,7 +2560,8 @@ class MoeCpuHost:
                             tblt[6], tblt[7], tblt[8],
                             False, True, False, True, False, True,
                             float(spec["act_limit"] or 0.0), float(spec["act_limit2"] or 0.0),
-                            n_act, None, None, lo, hi, mt, ord_t
+                            n_act, None, None, lo, hi, mt, ord_t,
+                            None, None, None
                         )
 
                 heavy = [(bi, e) for bi, e, _, _ in per_e if not (fused_t and counts_h[e] <= fused_t)]

@@ -51,6 +51,9 @@
     const int K_gate,                           \
     const int K_up,                             \
     const int K_down,                           \
+    const int* __restrict__ K_gate_experts,     \
+    const int* __restrict__ K_up_experts,       \
+    const int* __restrict__ K_down_experts,     \
                                                 \
     int* __restrict__ locks,                    \
                                                 \

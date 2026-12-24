@@ -287,6 +287,12 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
         const half* exp_down_suh = down_suh[expert_idx];
         const half* exp_down_svh = down_svh[expert_idx];
 
+        // Per-expert bitrate codes (half-bit units) when the caller passed tables; else the
+        // launch-wide uniform rates. The runtime-switch (t_bits == 0) inner kernels dispatch on these
+        const int K_g = K_gate_experts ? K_gate_experts[expert_idx] : K_gate;
+        const int K_u = K_up_experts ? K_up_experts[expert_idx] : K_up;
+        const int K_d = K_down_experts ? K_down_experts[expert_idx] : K_down;
+
         // Gather + input hadamard for g, u. Non-gated mode skips the g staging (and the g GEMM
         // below); the activation synthesizes the gate lane from u
         const bool gated = act_function != MOE_ACT_RELU2_NOGATE && act_function != MOE_ACT_CLAMPED_RELU2_NOGATE;
@@ -463,7 +469,7 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
             const half* in_addr     = p == 0 ? temp_state_g : (p == 1 ? temp_state_u : temp_intermediate_g);
             half* out_addr          = p == 0 ? temp_intermediate_g : (p == 1 ? temp_intermediate_u : temp_state_g);
             const uint16_t* trellis = p == 0 ? exp_gate_trellis : (p == 1 ? exp_up_trellis : exp_down_trellis);
-            const int K             = p == 0 ? K_gate : (p == 1 ? K_up : K_down);
+            const int K             = p == 0 ? K_g : (p == 1 ? K_u : K_d);
             const int size_k        = p == 2 ? intermediate_dim : hidden_dim;
             const int size_n        = p == 2 ? hidden_dim : intermediate_dim;
             if constexpr (PIPE_I8)
@@ -484,11 +490,11 @@ void exl3_moe_kernel(EXL3_MOE_KERNEL_ARGS)
         };
 
         if (gated)
-            gemm_up(temp_state_g, temp_intermediate_g, exp_gate_trellis, K_gate);
-        gemm_up(temp_state_u, temp_intermediate_u, exp_up_trellis, K_up);
+            gemm_up(temp_state_g, temp_intermediate_g, exp_gate_trellis, K_g);
+        gemm_up(temp_state_u, temp_intermediate_u, exp_up_trellis, K_u);
         group_barrier(group_idx, group_size, barrier_counters_sense);
         had_guad();
-        gemm_down(temp_intermediate_g, temp_state_g, exp_down_trellis, K_down);
+        gemm_down(temp_intermediate_g, temp_state_g, exp_down_trellis, K_d);
 #endif
         group_barrier(group_idx, group_size, barrier_counters_sense);
 

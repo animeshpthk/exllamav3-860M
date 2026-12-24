@@ -120,3 +120,75 @@ already exploits the same expert-sorted rows well.
 Conclusion: per-group launches are not the right mechanism. The remaining
 engine option is per-expert K inside one launch (option B), or requantizing
 to a uniform-K model (option C) for the existing fused path.
+
+## Option B result: per-expert K inside one launch (in-kernel switch)
+
+Implemented for ROCm (gfx1152 verified), mul1 codebook (mixed mcg stays dense):
+
+- `exl3_moe` accepts optional per-expert K code tables (gate/up/down, int32 in
+  half-bit units, `2*K + half`); the kernel reads the expert's code in its
+  expert loop and the host forces the `K = 0` runtime-switch instances (the
+  pipelined `k0_n128/n256_cb2` mainloop already dispatches every integer and
+  half rate, including the wide row tiles for 2.0..4.0).  Uniform-K launches
+  pass no tables and keep the compile-time instances.
+- `BC_BlockSparseMLP` / `exl3_rocm_moe_decode` accept optional per-expert K
+  code tables (decode encoding: integer 1..8, or 17..19 = `EXL3_HALF_BITS(1..3)`)
+  and launch the mixed-K GEMV kernels (`exl3_moe_dec_dot_mixed` and the grouped
+  variant), which switch on the expert's code once per block.  40 layers of the
+  target model take this path at decode bsz <= 8, and the fused `exl3_moe` tier
+  takes prefill.
+- Python: `MultiLinear(..., allow_mixed_k=True)` builds `K2` (fused kernel
+  encoding) and `K_dec` (decode encoding) tensors for the expert lists; the
+  fused tier, `bc` decode path and `support_fused` are enabled when the layer's
+  codebook is mul1, all bitrates are dispatchable, dims are 128-aligned, there
+  are no biases, and the activation is supported.  `EXL3_MIXED_K_FUSED=0` leaves
+  mixed-K layers on the dense per-expert path for A/B; `EXL3_ROCM_MOE_DECODE=0`
+  also declines the fused decode tier.
+
+Correctness (same model/config, reference = the fork's dense mixed-K path; no
+upstream build or fp16 reference was present in this session):
+
+- Greedy 24-token digest through prefill + decode is byte-identical to the
+  dense path (`tools/gen_digest.py`, diff identical).
+- Cache-less full-sequence logits, 192 positions (mixed vs dense):
+  mean KLD 0.001420, median 0.000182, p90 0.002239, max 0.0768;
+  top-1 agreement 99.5% overall and 100% on the 186 confident positions
+  (reference top-2 lead > 1.0).
+- Teacher-forced prefill + decode logits, 24 decode steps (same prefix and
+  forced suffix so both arms see identical tokens):
+  mean KLD 0.003255, median 0.000251, max 0.0532; top-1 100% (23/23 confident).
+  (An unconstrained decode-logit diff on an ambiguous prompt flips the first
+  token between English repetition and a Chinese translation, a near-tie
+  butterfly effect — the forced run is the valid decode comparison.)
+
+Performance, same build, interleaved (`EXL3_MIXED_K_FUSED=0` dense vs mixed),
+single-run ±5% clock noise:
+
+| arm | PP 2048 @ d0 (T/s) | TG 128 (T/s) |
+|---|---:|---:|
+| dense | 389.9 / 391.8 | 9.9 / 9.3 |
+| mixed-K option B | 412.4 / 419.4 | 13.9 / 13.8 |
+| delta | +6.4% | +44% |
+
+16K depth spot check (one pair, not interleaved; PP512 TG64 @ d16384):
+
+| arm | prefill (T/s) | decode (T/s) |
+|---|---:|---:|
+| dense | 207.3 | 9.3 |
+| mixed-K option B | 214.4 | 14.3 |
+| delta | +3.4% | +54% |
+
+The dense baseline's absolute rates in that session were lower than earlier
+runs (clock/thermal drift), so only the paired deltas should be compared.  The
+prefill win is modest because the dense tier already batched experts well; the
+decode win is large because the per-expert GEMV loop and torch glue (~7158
+launches/token, 71% GPU idle) are replaced by one fused MoE kernel per tier per
+layer plus the two-launch ROCm decode path.
+
+Build note: `setup.py` does not call `patch_hip_ninja_file_writer` (only the
+JIT `ext.py` does), so a header edit does not rebuild dependent `.o` files.
+After this change, a stale build that only recompiled `exl3_moe.cu` links old
+kernel instances with the new host arg layout and hangs (the shifted `locks`
+argument).  Remove `build/temp.../*/exl3_moe_inst_*.o` (or do a clean build)
+when rebuilding an existing tree.  Instance objects for `exl3_moe_inst_*` and
+the decode kernels were force-rebuilt for the numbers above.

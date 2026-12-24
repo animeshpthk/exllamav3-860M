@@ -2017,11 +2017,93 @@ void exl3_moe_dec_dot
     }
 }
 
+// Per-expert bitrates (mixed K): the same block body with the bit width selected from the
+// per-matrix code table (decode encoding: integer 1..8, or 17..19 = EXL3_HALF_BITS(1..3)).
+// One kernel covers every expert in the launch; each block serves one slot and its expert, so
+// the switch is taken once per block. mul1 codebook only (the host checks cb == 2).
+template <int cb, bool c_fp32, int WARPS_PER_BLOCK>
+static __global__
+__launch_bounds__(WARPS_PER_BLOCK * 32)
+__attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
+void exl3_moe_dec_dot_mixed
+(
+    Exl3GemvMrParams* __restrict__ pb,
+    const uintptr_t* __restrict__ B_list,
+    const uintptr_t* __restrict__ svh_list,
+    const int* __restrict__ K_list,
+    const int64_t* __restrict__ sel,
+    const half* __restrict__ weights,
+    const half* __restrict__ A_had,
+    void* __restrict__ C,
+    float* __restrict__ out_dst,
+    const int out_ld,
+    const int size_k,
+    const int size_n,
+    const int S,
+    const int E,
+    const int num_tokens,
+    const int core,
+    const int tpb
+)
+{
+    static_assert(cb == 2, "mixed-K decode kernels cover the mul1 codebook");
+    const int warp_id = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int j = blockIdx.y;
+    const int tile_n = blockIdx.x * tpb;
+    const int n_tiles = size_n / 16;
+    const int n_segs = size_n / 128;
+    const int js = j < S ? j : j - S;
+    const int mat = (int) sel[js] + (j < S ? 0 : E);
+    const int K = K_list[mat];
+    const int64_t row_off = (int64_t) j * size_n;
+
+    #define EXL3_MOE_DEC_MIXED_1(bits_val) \
+        do { \
+            if (weights) \
+            { \
+                const float w_scale = 0.088388347648f * __half2float(weights[j]); \
+                exl3_gemv_mr_body<bits_val, c_fp32, cb, WARPS_PER_BLOCK, 1> \
+                ( \
+                    A_had + (int64_t) j * size_k, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n, \
+                    C, row_off, size_n, 1, (const half*) svh_list[mat], \
+                    pb->seg_counters + j * n_segs, warp_id, lane, core, tpb, \
+                    w_scale, pb->red_counters, S, size_n, num_tokens, out_dst, out_ld \
+                ); \
+            } \
+            else \
+            { \
+                exl3_gemv_mr_body<bits_val, c_fp32, cb, WARPS_PER_BLOCK, 1> \
+                ( \
+                    A_had + (int64_t) j * size_k, size_k, (const uint16_t*) B_list[mat], size_k, n_tiles, tile_n, \
+                    C, row_off, size_n, 1, (const half*) svh_list[mat], \
+                    pb->seg_counters + j * n_segs, warp_id, lane, core, tpb \
+                ); \
+            } \
+        } while (0)
+    switch (K)
+    {
+        case 1: EXL3_MOE_DEC_MIXED_1(1); break;
+        case 2: EXL3_MOE_DEC_MIXED_1(2); break;
+        case 3: EXL3_MOE_DEC_MIXED_1(3); break;
+        case 4: EXL3_MOE_DEC_MIXED_1(4); break;
+        case 5: EXL3_MOE_DEC_MIXED_1(5); break;
+        case 6: EXL3_MOE_DEC_MIXED_1(6); break;
+        case 7: EXL3_MOE_DEC_MIXED_1(7); break;
+        case 8: EXL3_MOE_DEC_MIXED_1(8); break;
+        case EXL3_HALF_BITS(1): EXL3_MOE_DEC_MIXED_1(EXL3_HALF_BITS(1)); break;
+        case EXL3_HALF_BITS(2): EXL3_MOE_DEC_MIXED_1(EXL3_HALF_BITS(2)); break;
+        case EXL3_HALF_BITS(3): EXL3_MOE_DEC_MIXED_1(EXL3_HALF_BITS(3)); break;
+    }
+    #undef EXL3_MOE_DEC_MIXED_1
+}
+
 static void exl3_moe_dec_launch_dot
 (
     Exl3GemvMrParams* pb, const uintptr_t* B_list, const uintptr_t* svh_list, const int64_t* sel,
     const half* weights, const half* A_had, void* C, float* out_dst, int out_ld, int size_k, int size_n, int S, int E,
-    int num_tokens, int slots, int top_k, int K, int cb, bool c_fp32, int device, cudaStream_t stream
+    int num_tokens, int slots, int top_k, int K, int cb, bool c_fp32, int device, cudaStream_t stream,
+    const int* K_list = nullptr
 )
 {
     const int n_tiles = size_n / 16;
@@ -2032,6 +2114,24 @@ static void exl3_moe_dec_launch_dot
     dim3 grid(n_tiles / tpb, slots);
     dim3 block(warps * 32);
     size_t smem = exl3_gemv_mr_smem_bytes(warps, 1);
+
+    if (K_list)
+    {
+        TORCH_CHECK(cb == 2, "moe_decode: mixed-K kernels require the mul1 codebook");
+        #define MOE_DEC_MX_L3(warps_val) \
+            if (c_fp32) hipLaunchKernelGGL((exl3_moe_dec_dot_mixed<2, true, warps_val>), grid, block, smem, stream, \
+                pb, B_list, svh_list, K_list, sel, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, num_tokens, core, tpb); \
+            else hipLaunchKernelGGL((exl3_moe_dec_dot_mixed<2, false, warps_val>), grid, block, smem, stream, \
+                pb, B_list, svh_list, K_list, sel, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, num_tokens, core, tpb);
+        switch (warps)
+        {
+            case 4:  MOE_DEC_MX_L3(4)  break;
+            case 8:  MOE_DEC_MX_L3(8)  break;
+            case 16: MOE_DEC_MX_L3(16) break;
+        }
+        #undef MOE_DEC_MX_L3
+        return;
+    }
 
     #define MOE_DEC_L3(bits_val, codebook, warps_val) \
         if (c_fp32) hipLaunchKernelGGL((exl3_moe_dec_dot<bits_val, true, codebook, warps_val>), grid, block, smem, stream, \
@@ -2469,13 +2569,130 @@ void exl3_moe_dec_dot_grouped
     }
 }
 
+// Grouped mixed-K variant (mul1 codebook): the group's expert picks the bit width from the
+// per-matrix code table, then runs the same M-row body as exl3_moe_dec_dot_grouped.
+template <int cb, bool c_fp32, int WARPS_PER_BLOCK>
+static __global__
+__launch_bounds__(WARPS_PER_BLOCK * 32)
+__attribute__((amdgpu_flat_work_group_size(WARPS_PER_BLOCK * 32, WARPS_PER_BLOCK * 32)))
+void exl3_moe_dec_dot_grouped_mixed
+(
+    Exl3GemvMrParams* __restrict__ pb,
+    const uintptr_t* __restrict__ B_list,
+    const uintptr_t* __restrict__ svh_list,
+    const int* __restrict__ K_list,
+    const uintptr_t* __restrict__ d_bias_list,
+    const half* __restrict__ weights,
+    const half* __restrict__ A_had,
+    void* __restrict__ C,
+    float* __restrict__ out_dst,
+    const int out_ld,
+    const int size_k,
+    const int size_n,
+    const int S,
+    const int E,
+    const int n_proj,
+    const int top_k,
+    const int num_tokens,
+    const int tpb
+)
+{
+    static_assert(cb == 2, "mixed-K decode kernels cover the mul1 codebook");
+    const int warp_id = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int by = blockIdx.y;
+    const int g = (n_proj == 2) ? (by >> 1) : by;
+    const int proj = (n_proj == 2) ? (by & 1) : 0;
+    const int tile_n = blockIdx.x * tpb;
+    const int ng = pb->moe_num_groups;
+
+    if (ng == 0)
+    {
+        if constexpr (c_fp32)
+        {
+            if (by == 0 && warp_id == 0 && lane < 16)
+            {
+                for (int t = 0; t < num_tokens; ++t)
+                    for (int ti = 0; ti < tpb; ++ti)
+                    {
+                        const int col = (tile_n + ti) * 16 + lane;
+                        if (col < out_ld) out_dst[(int64_t) t * out_ld + col] = 0.0f;
+                    }
+            }
+        }
+        return;
+    }
+    if (g >= ng) return;
+
+    const int expert = pb->moe_group_expert[g];
+    const int cnt = pb->moe_group_count[g];
+    const int last_slot = pb->moe_group_slots[g][cnt - 1];
+    int slots[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r)
+        slots[r] = (r < cnt) ? pb->moe_group_slots[g][r] : last_slot;
+
+    const int mat = expert + (proj ? E : 0);
+    const int K = K_list[mat];
+    const int n_tiles = size_n / 16;
+    const int n_segs = size_n / 128;
+    const half* A_base = A_had + (proj ? (int64_t) S * size_k : 0);
+    void* C_base = proj ? (void*) (((half*) C) + (int64_t) S * size_n) : C;
+    int* seg_ctr = pb->seg_counters + (g * n_proj + proj) * n_segs;
+    const uint16_t* B = (const uint16_t*) B_list[mat];
+    const half* svh = (const half*) svh_list[mat];
+    const half* d_bias = (c_fp32 && d_bias_list) ? (const half*) d_bias_list[expert] : nullptr;
+    const int active_slots = pb->moe_active_slots;
+    const uint64_t active_mask = pb->moe_active_mask;
+
+    #define EXL3_MOE_DEC_GMIXED_1(bits_val) \
+        do { \
+            if (cnt == 1) \
+                exl3_moe_dec_dot_grouped_body<bits_val, c_fp32, cb, WARPS_PER_BLOCK, 1>( \
+                    A_base, B, svh, d_bias, weights, C_base, out_dst, out_ld, slots, 1, \
+                    size_k, size_n, n_tiles, tile_n, seg_ctr, pb->red_counters, \
+                    active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb); \
+            else if (cnt == 2) \
+                exl3_moe_dec_dot_grouped_body<bits_val, c_fp32, cb, WARPS_PER_BLOCK, 2>( \
+                    A_base, B, svh, d_bias, weights, C_base, out_dst, out_ld, slots, 2, \
+                    size_k, size_n, n_tiles, tile_n, seg_ctr, pb->red_counters, \
+                    active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb); \
+            else if (cnt <= 4) \
+                exl3_moe_dec_dot_grouped_body<bits_val, c_fp32, cb, WARPS_PER_BLOCK, 4>( \
+                    A_base, B, svh, d_bias, weights, C_base, out_dst, out_ld, slots, cnt, \
+                    size_k, size_n, n_tiles, tile_n, seg_ctr, pb->red_counters, \
+                    active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb); \
+            else \
+                exl3_moe_dec_dot_grouped_body<bits_val, c_fp32, cb, WARPS_PER_BLOCK, 8>( \
+                    A_base, B, svh, d_bias, weights, C_base, out_dst, out_ld, slots, cnt, \
+                    size_k, size_n, n_tiles, tile_n, seg_ctr, pb->red_counters, \
+                    active_slots, active_mask, top_k, num_tokens, warp_id, lane, tpb); \
+        } while (0)
+    switch (K)
+    {
+        case 1: EXL3_MOE_DEC_GMIXED_1(1); break;
+        case 2: EXL3_MOE_DEC_GMIXED_1(2); break;
+        case 3: EXL3_MOE_DEC_GMIXED_1(3); break;
+        case 4: EXL3_MOE_DEC_GMIXED_1(4); break;
+        case 5: EXL3_MOE_DEC_GMIXED_1(5); break;
+        case 6: EXL3_MOE_DEC_GMIXED_1(6); break;
+        case 7: EXL3_MOE_DEC_GMIXED_1(7); break;
+        case 8: EXL3_MOE_DEC_GMIXED_1(8); break;
+        case EXL3_HALF_BITS(1): EXL3_MOE_DEC_GMIXED_1(EXL3_HALF_BITS(1)); break;
+        case EXL3_HALF_BITS(2): EXL3_MOE_DEC_GMIXED_1(EXL3_HALF_BITS(2)); break;
+        case EXL3_HALF_BITS(3): EXL3_MOE_DEC_GMIXED_1(EXL3_HALF_BITS(3)); break;
+    }
+    #undef EXL3_MOE_DEC_GMIXED_1
+}
+
 static void exl3_moe_dec_launch_dot_grouped
 (
     Exl3GemvMrParams* pb, const uintptr_t* B_list, const uintptr_t* svh_list,
     const uintptr_t* d_bias_list, const half* weights, const half* A_had, void* C,
     float* out_dst, int out_ld, int size_k, int size_n, int S, int E, int n_proj,
     int num_tokens, int slots, int top_k, int K, int cb, bool c_fp32,
-    int max_run, int device, cudaStream_t stream
+    int max_run, int device, cudaStream_t stream,
+    const int* K_list = nullptr
 )
 {
     const int n_tiles = size_n / 16;
@@ -2484,6 +2701,24 @@ static void exl3_moe_dec_launch_dot_grouped
     dim3 grid(n_tiles / tpb, slots);
     dim3 block(warps * 32);
     size_t smem = exl3_gemv_mr_smem_bytes(warps, max_run);
+
+    if (K_list)
+    {
+        TORCH_CHECK(cb == 2, "moe_decode: mixed-K kernels require the mul1 codebook");
+        #define MOE_DEC_MX_G3(warps_val) \
+            if (c_fp32) hipLaunchKernelGGL((exl3_moe_dec_dot_grouped_mixed<2, true, warps_val>), grid, block, smem, stream, \
+                pb, B_list, svh_list, K_list, d_bias_list, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, n_proj, top_k, num_tokens, tpb); \
+            else hipLaunchKernelGGL((exl3_moe_dec_dot_grouped_mixed<2, false, warps_val>), grid, block, smem, stream, \
+                pb, B_list, svh_list, K_list, d_bias_list, weights, A_had, C, out_dst, out_ld, size_k, size_n, S, E, n_proj, top_k, num_tokens, tpb);
+        switch (warps)
+        {
+            case 4:  MOE_DEC_MX_G3(4)  break;
+            case 8:  MOE_DEC_MX_G3(8)  break;
+            case 16: MOE_DEC_MX_G3(16) break;
+        }
+        #undef MOE_DEC_MX_G3
+        return;
+    }
 
     #define MOE_DEC_G3(bits_val, codebook, warps_val) \
         if (c_fp32) hipLaunchKernelGGL((exl3_moe_dec_dot_grouped<bits_val, true, codebook, warps_val>), grid, block, smem, stream, \
@@ -2566,7 +2801,9 @@ void exl3_rocm_moe_decode
     double act_limit,
     double act_limit2,
     int64_t min_expert,
-    int64_t max_expert
+    int64_t max_expert,
+    const c10::optional<at::Tensor>& K_gu_codes,
+    const c10::optional<at::Tensor>& K_d_codes
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(y.device());
@@ -2602,8 +2839,27 @@ void exl3_rocm_moe_decode
                 && Ho / 128 <= EXL3_MGEMV_RED_COUNTERS && S * (Ho / 128) <= EXL3_MGEMV_SEG_COUNTERS,
                 "moe_decode: shape exceeds the arrival counters");
     TORCH_CHECK(I / 16 <= EXL3_GEMV_SPLITK_MAX_TILES && Ho / 16 <= EXL3_GEMV_SPLITK_MAX_TILES, "moe_decode: output too wide");
-    TORCH_CHECK(cb_gu >= 0 && cb_gu <= 2 && cb_d >= 0 && cb_d <= 2
-                && exl3_gemv_mr_k_ok((int) K_gu, (int) cb_gu) && exl3_gemv_mr_k_ok((int) K_d, (int) cb_d), "moe_decode: K/cb");
+    const bool mixed_K = K_gu_codes.has_value();
+    TORCH_CHECK(K_d_codes.has_value() == mixed_K, "moe_decode: provide both K code tables or none");
+    TORCH_CHECK(cb_gu >= 0 && cb_gu <= 2 && cb_d >= 0 && cb_d <= 2, "moe_decode: K/cb");
+    const int* K_gu_p = nullptr;
+    const int* K_d_p = nullptr;
+    if (mixed_K)
+    {
+        const at::Tensor& kg = K_gu_codes.value();
+        const at::Tensor& kd = K_d_codes.value();
+        TORCH_CHECK_DTYPE(kg, kInt);
+        TORCH_CHECK_DTYPE(kd, kInt);
+        TORCH_CHECK(kg.is_contiguous() && kg.dim() == 1 && kg.size(0) == n_proj * E && kg.device() == y.device(),
+                    "moe_decode: K_gu codes must be contiguous int32 of n_proj * E on the input device");
+        TORCH_CHECK(kd.is_contiguous() && kd.dim() == 1 && kd.size(0) == E && kd.device() == y.device(),
+                    "moe_decode: K_d codes must be contiguous int32 of E on the input device");
+        TORCH_CHECK(cb_gu == 2 && cb_d == 2, "moe_decode: mixed-K kernels require the mul1 codebook");
+        K_gu_p = (const int*) kg.data_ptr();
+        K_d_p = (const int*) kd.data_ptr();
+    }
+    else
+        TORCH_CHECK(exl3_gemv_mr_k_ok((int) K_gu, (int) cb_gu) && exl3_gemv_mr_k_ok((int) K_d, (int) cb_d), "moe_decode: K/cb");
 
     int device = y.get_device();
     Exl3GemvMrParams* pb = exl3_moe_dec_param_block(device, true);
@@ -2635,13 +2891,13 @@ void exl3_rocm_moe_decode
     {
         exl3_moe_dec_launch_dot_grouped(pb, (const uintptr_t*) gu_trellis.data_ptr(), (const uintptr_t*) gu_svh.data_ptr(),
             nullptr, nullptr, (const half*) yh.data_ptr(), gu.data_ptr(), nullptr, 0, Hi, I, S, E, n_proj,
-            1, n_proj * S, top_k, (int) K_gu, (int) cb_gu, false, max_run, device, stream);
+            1, n_proj * S, top_k, (int) K_gu, (int) cb_gu, false, max_run, device, stream, K_gu_p);
     }
     else
     {
         exl3_moe_dec_launch_dot(pb, (const uintptr_t*) gu_trellis.data_ptr(), (const uintptr_t*) gu_svh.data_ptr(),
             sel_p, nullptr, (const half*) yh.data_ptr(), gu.data_ptr(), nullptr, 0, Hi, I, S, E, 1, n_proj * S, top_k,
-            (int) K_gu, (int) cb_gu, false, device, stream);
+            (int) K_gu, (int) cb_gu, false, device, stream, K_gu_p);
     }
     // 3. activation (+ optional gate/up biases) + down input rotation
     {
@@ -2656,14 +2912,14 @@ void exl3_rocm_moe_decode
     {
         exl3_moe_dec_launch_dot_grouped(pb, (const uintptr_t*) d_trellis.data_ptr(), (const uintptr_t*) d_svh.data_ptr(),
             d_bias_p, weights_p, (const half*) a_had.data_ptr(), out.data_ptr(), (float*) out_dst.data_ptr(), H,
-            I, Ho, S, 0, 1, bsz, S, top_k, (int) K_d, (int) cb_d, true, max_run, device, stream);
+            I, Ho, S, 0, 1, bsz, S, top_k, (int) K_d, (int) cb_d, true, max_run, device, stream, K_d_p);
     }
     else
     {
         exl3_moe_dec_launch_dot(pb, (const uintptr_t*) d_trellis.data_ptr(), (const uintptr_t*) d_svh.data_ptr(),
             sel_p, weights_p, (const half*) a_had.data_ptr(), out.data_ptr(),
             (float*) out_dst.data_ptr(), H, I, Ho, S, 0, bsz,
-            S, top_k, (int) K_d, (int) cb_d, true, device, stream);
+            S, top_k, (int) K_d, (int) cb_d, true, device, stream, K_d_p);
     }
     cuda_check(cudaPeekAtLastError());
 }

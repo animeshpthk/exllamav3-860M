@@ -81,6 +81,13 @@ struct BC_BlockSparseMLP
     c10::optional<at::Tensor> up_bias_ptrs;
     c10::optional<at::Tensor> down_bias_ptrs;
 
+    // Per-expert K codes (int32 decode encoding: integer 1..8, or 17..19 = EXL3_HALF_BITS(1..3)),
+    // one per expert, for mixed-K layers. Only the
+    // ROCm fused decode kernels consume them (mul1 codebook, cb == 2); every other path keeps the
+    // launch-wide K floats.
+    bool mixed_K = false;
+    c10::optional<at::Tensor> gate_K_codes, up_K_codes, down_K_codes;
+
     // Output of the fused decode path (run_bszN): the trimmed, reduced row per token
     at::Tensor out_bszn;    // (MAX_BSZN, H) fp32
 
@@ -115,6 +122,8 @@ struct BC_BlockSparseMLP
     bool rdna_moe = false;
     at::Tensor rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh;     // (2E) gate+up tables if gated, else (E) up tables
     int rdna_K_gu = 0, rdna_K_d = 0, rdna_cb = 0, rdna_act = 0;
+    bool rdna_mixed_K = false;
+    at::Tensor rdna_gu_K, rdna_d_K;     // (2E) gate+up / (E) down per-expert K codes
     bool run_bszN_rdna(
         const at::Tensor& y,
         const at::Tensor& selected_experts,
@@ -191,7 +200,10 @@ struct BC_BlockSparseMLP
         bool _sh_coop = false,
         bool _act_softcap = false,
         float _act_limit2 = 0.0f,
-        bool _act_clamped_relu2 = false
+        bool _act_clamped_relu2 = false,
+        c10::optional<at::Tensor> _gate_K_codes = c10::nullopt,
+        c10::optional<at::Tensor> _up_K_codes = c10::nullopt,
+        c10::optional<at::Tensor> _down_K_codes = c10::nullopt
     );
 
     cudaEvent_t launch_shared_expert

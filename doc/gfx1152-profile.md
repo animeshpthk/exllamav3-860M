@@ -169,3 +169,27 @@ Launch scoping for decode (PP 32 TG 64 trace, ~7158 launches/token):
 The two dominant sources are per-expert GEMVs and glue/copies from the dense
 MoE path, i.e. the mixed-K problem again in launch form: a per-expert-K fused
 kernel (option B) is the only change that removes both at once.
+
+## Mixed-K option B: in-kernel per-expert K
+
+Implemented per-expert K inside the fused `exl3_moe` kernel and the ROCm fused
+decode GEMV kernels (`exl3_moe_dec_dot_mixed`, grouped variant), with Python
+wiring through `MultiLinear.K2`/`K_dec` and `BC_BlockSparseMLP`.  Default on for
+mixed-K mul1 layers (`EXL3_MIXED_K_FUSED=0` restores the dense path for A/B).
+Details and correctness in `doc/mixed-k-moe.md`.
+
+Correctness vs dense (same model/config, no upstream/fp16 reference here):
+greedy 24-token digest identical; cache-less prefill logits KLD mean 0.00142
+(median 0.00018, p90 0.00224); teacher-forced decode logits KLD mean 0.00326
+(median 0.00025), top-1 100% at 23 confident steps.
+
+Same-build A/B, interleaved (dense = `EXL3_MIXED_K_FUSED=0`):
+
+| arm | PP 2048 @ d0 | TG 128 |
+|---|---:|---:|
+| dense | 389.9 / 391.8 T/s | 9.9 / 9.3 T/s |
+| mixed-K option B | 412.4 / 419.4 T/s | 13.9 / 13.8 T/s |
+
++6.4% prefill, +44% decode.  16K-depth single-pair spot check (PP512 TG64
+@ d16384): prefill 207.3 -> 214.4 T/s (+3.4%), decode 9.3 -> 14.3 T/s (+54%).
+Dense absolute rates drifted lower this session; compare paired deltas only.
