@@ -3,6 +3,7 @@ from typing_extensions import override
 import torch
 from ..model.config import Config
 from ..util.rope import RopeSettings, RoPE
+from ..cache.cache import alloc_cache_layer
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear, RMSNorm, LayerNorm
 from .linear import has_runtime_lora, lora_graphed, lora_epoch
@@ -477,7 +478,7 @@ class Attention(Module):
 
         # Cache
         for cl in self.cache_layers:
-            cl.alloc(device)
+            alloc_cache_layer(cl, device)
 
         if self.rope_settings:
             self.rope = RoPE(

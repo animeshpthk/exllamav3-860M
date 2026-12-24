@@ -15,6 +15,7 @@ from ..util.rope import RopeStyle, yarn_inv_freq
 from ..util.tensor import g_tensor_cache, get_for_device
 from ..util.device_copy import to_device
 from .quant.exl3 import LinearEXL3
+from ..cache.cache import alloc_cache_layer
 from ..cache.dsa import DSV4LayerState, CacheLayer_dsa
 from .multilinear import MultiLinear
 from .attention_fn.dsa_triton import dsa_attn, dsa_indexer_scores, dsa_debug_bounds
@@ -704,7 +705,7 @@ class DSV4Attention(Module):
         for rl in self.recurrent_layers:
             rl.alloc(device)
         for cl in self.cache_layers:
-            cl.alloc(device)
+            alloc_cache_layer(cl, device)
 
 
     @override
@@ -989,7 +990,7 @@ class DSV4Attention(Module):
         for rl in self.recurrent_layers:
             rl.alloc(device)
         for cl in self.cache_layers:
-            cl.alloc(device)
+            alloc_cache_layer(cl, device)
 
 
     def _rope_type(self):

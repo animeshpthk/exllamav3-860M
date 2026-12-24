@@ -1161,6 +1161,14 @@ On ROCm it is off unless set to `1`: where the driver cannot reserve virtual add
 allocation after the first fails as out of memory. With `1` it is turned on like on CUDA, unless the
 allocator is configured through `PYTORCH_HIP_ALLOC_CONF` or `PYTORCH_ALLOC_CONF`.
 
+gfx1152 evaluation (Radeon 860M, ROCm 10.2, 22.35 GiB GTT, 2026-12-24) **rejected enabling this by
+default**: although `=1` eliminates ~0.84 GiB of allocator fragmentation and can rescue a narrow
+long-context OOM window, 6/6 interleaved order-reversed d0 PP2048 pairs regressed by −8.73% mean /
+−8.18% median (clock-normalized −8.67% / −8.15%, outside the ±5% clock noise band; decode neutral),
+load time rose ~4–5 s, and under ~512 MiB extra GTT pressure `=1` degraded a clean autosplit OOM into
+a hard `HSA_STATUS_ERROR_MEMORY_FAULT` / SIGABRT. Keep it opt-in (`=1`) only when the extra capacity
+outweighs those trade-offs; details in `doc/gfx1152-profile.md` (S3a).
+
 ### `EXL3_LOAD_ARENA` (default: `1`)
 
 Slab allocation for small weight tensors during (deferred) module loads: tensors up to 16 MB

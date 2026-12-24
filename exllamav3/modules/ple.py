@@ -15,6 +15,7 @@ from ..model.model_tp_alloc import TPAllocation
 from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 from ..model.config import Config
 from ..util.tensor import get_for_device
+from ..util.memory import SCRATCH_OOM_HINTS, oom_context
 from ..cache.recurrent import host_copy
 
 """
@@ -571,9 +572,21 @@ class PLELayer(Module):
             delta = None
             for t0, t1 in slabs:
                 if delta is None or delta.shape[1] != t1 - t0:
-                    delta = torch.empty((bsz, t1 - t0, H, D), dtype = torch.float, device = streams.device)
-                conv_stream = torch.empty((bsz, H * D, self.conv_state_len + (t1 - t0)),
-                                          dtype = torch.half, device = streams.device)
+                    with oom_context(
+                        f"ple {self.key} slab delta ({bsz} x {t1 - t0} x {H} x {D} fp32)",
+                        device = streams.device,
+                        requested_bytes = bsz * (t1 - t0) * H * D * 4,
+                        hints = SCRATCH_OOM_HINTS,
+                    ):
+                        delta = torch.empty((bsz, t1 - t0, H, D), dtype = torch.float, device = streams.device)
+                with oom_context(
+                    f"ple {self.key} conv stream ({bsz} x {H * D} x {self.conv_state_len + (t1 - t0)} fp16)",
+                    device = streams.device,
+                    requested_bytes = bsz * H * D * (self.conv_state_len + (t1 - t0)) * 2,
+                    hints = SCRATCH_OOM_HINTS,
+                ):
+                    conv_stream = torch.empty((bsz, H * D, self.conv_state_len + (t1 - t0)),
+                                              dtype = torch.half, device = streams.device)
                 ext.ple_forward_streams(
                     streams[:, t0:t1], emb[:, t0:t1],
                     self.key_proj.inner.staged_weight(), self.value_proj.inner.staged_weight(),
@@ -601,7 +614,13 @@ class PLELayer(Module):
             delta = None
             for t0, t1 in slabs:
                 if delta is None or delta.shape[1] != t1 - t0:
-                    delta = torch.empty((bsz, t1 - t0, H, D), dtype = torch.float, device = streams.device)
+                    with oom_context(
+                        f"ple {self.key} fused slab delta ({bsz} x {t1 - t0} x {H} x {D} fp32)",
+                        device = streams.device,
+                        requested_bytes = bsz * (t1 - t0) * H * D * 4,
+                        hints = SCRATCH_OOM_HINTS,
+                    ):
+                        delta = torch.empty((bsz, t1 - t0, H, D), dtype = torch.float, device = streams.device)
                 ext.ple_forward_streams_fused(
                     streams[:, t0:t1], emb[:, t0:t1], self.kv_proj.inner.staged_weight(),
                     self.norm_key.weight.data, self.norm_query.weight.data,

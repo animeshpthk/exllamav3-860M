@@ -10,6 +10,7 @@ from .rmsnorm import RMSNorm
 from .layernorm import LayerNorm
 from ..constants import PAGE_SIZE
 from ..model.config import Config
+from ..util.memory import SCRATCH_OOM_HINTS, oom_context
 
 """
 QSA (Qwen sparse attention) indexer: selects which tokens each query may attend to, at 4-token
@@ -771,8 +772,16 @@ class QSAIndexer(Module):
                         is_sysmem = bool(getattr(layer, "sysmem", False))
                         window = (not is_sysmem) and max(n_win) * PAGE_SIZE <= self.DEQUANT_TOKENS
                         if window:
-                            kd = torch.empty((max(n_win), PAGE_SIZE, kvh, hd), dtype = torch.half, device = q.device)
-                            vd = torch.empty_like(kd)
+                            window_bytes = 2 * max(n_win) * PAGE_SIZE * kvh * hd * 2
+                            with oom_context(
+                                f"qsa_indexer layer {getattr(self, 'layer_idx', '?')} dequant window "
+                                f"({max(n_win)} x {PAGE_SIZE} tokens)",
+                                device = q.device,
+                                requested_bytes = window_bytes,
+                                hints = SCRATCH_OOM_HINTS,
+                            ):
+                                kd = torch.empty((max(n_win), PAGE_SIZE, kvh, hd), dtype = torch.half, device = q.device)
+                                vd = torch.empty_like(kd)
                     for b in range(bsz):
                         pos0 = lens[b]
                         bt_b = bt[b].contiguous()

@@ -1,6 +1,6 @@
 # HANDOFF — exllamav3 gfx1152 tuning fork
 
-Updated: 2026-12-24 (S1 safe MoE group-width/concurrency clamp and S2 compiler warning cleanup both ACCEPTED and committed; next: S3a/S3b, then public-repo release prep).
+Updated: 2026-12-24 (S1, S2 and S3b ACCEPTED and committed; S3a REJECTED — opt-in only. Next: public-repo release prep and publish `exllamav3-860M` per explicit user request).
 
 ## Compaction block (read this first after a fresh context)
 
@@ -17,11 +17,13 @@ deliverables and workflow rules live in `AGENTS.md`,
 them instead of duplicating work in the orchestrator context.
 
 Repo: `/var/home/fine/AI-slop/exllamav3/exllamav3`, branch `gfx1152-tuning`,
-HEAD = this S2 commit (compiler warning cleanup; prior HEAD `5e0d66f4` S1 safe
-MoE group-width/concurrency clamp, before that `f73c8eb1` docs-only); tree clean.
-Fix 2a (`EXL3_MOE_DEC_REL_FENCE`) was rejected and fully reverted. Installed `.so`
+HEAD = this S3b commit (actionable OOM errors + final-failure cleanup; prior HEAD
+`6ece5161` S2 compiler warning cleanup, `5e0d66f4` S1 safe MoE group-width/
+concurrency clamp, before that `f73c8eb1` docs-only); tree clean. Fix 2a
+(`EXL3_MOE_DEC_REL_FENCE`) was rejected and fully reverted. Installed `.so`
 sha256 `6e4599657754d13903453ba0e13fbeeecb998ef57e77a86cb36c086db18703f5`
-(S2 build, `/tmp/opencode/exllamav3_ext.s2.so` / `s2_new.so`); S1 baseline `.so`
+(S2 build, `/tmp/opencode/exllamav3_ext.s2.so` / `s2_new.so`; **unchanged by
+Python-only S3b**, also saved as `/tmp/opencode/s3b_baseline.so`); S1 baseline `.so`
 `e47f0a72cd53d1400038e7e1e4cb72f531b37bdb1ed5c25161b61c40a7fe32e0`
 (`/tmp/opencode/s2_baseline.so`, `/tmp/opencode/exllamav3_ext.s1.so`); pre-S1 /
 Fix 1 baseline `.so` `c3e54cc226a5cc11fd7fc46e99655a60bd8370b38f57aa8343719b2ac61a7297`
@@ -32,17 +34,25 @@ Hardware: AMD Radeon 860M, gfx1152, 8 CU / 4 WGP, 22.35 GiB GTT, ROCm 10.2
 Active jobs: none. No GPU jobs running; one GPU owner at a time, TabbyAPI idle.
 **User pivot (2026-12-24):** speed tuning paused; focus on **stability,
 warnings, bugs, memory efficiency, and graceful behavior under extreme OOM**.
-Audit `/tmp/opencode/scout-stability-memory-audit.md`, **S1** (MoE clamp) and
-**S2** (warning cleanup, 24 → 0 incremental warnings) are complete. Next: **S3a**
-(`EXL3_EXPANDABLE_SEGMENTS` arch-gated adoption + PP/TG A/B) and **S3b** (graceful
-OOM messages / final-failure cleanup), then **public-repo release prep requested
-by user** (prepare fork, README/license/.gitignore/secret scan, publish public
-GitHub repo `exllamav3-860M` — no push until release phase).
+Audit `/tmp/opencode/scout-stability-memory-audit.md`, **S1** (MoE clamp),
+**S2** (warning cleanup, 24 → 0 incremental warnings) and **S3b** (actionable
+OOM errors, ACCEPT) are complete; **S3a** (`EXL3_EXPANDABLE_SEGMENTS=1` default)
+was **REJECTED** — keep default `0` on gfx1152, opt-in only.
+**Next (explicit user request): public-repo release prep and publish** — prepare
+the fork for public GitHub repo `exllamav3-860M` (README/license/attribution/
+.gitignore, secret + private-path + large-binary audit, branch/push plan). The
+user gave **explicit approval to push for the release phase**; push happens only
+in that release phase, not during tuning integration.
 Speed plan `/tmp/opencode/roofline_fix_plan.md` (Fix 3+) and deferred speed items
 from the stability audit are **deferred**, not active.
 
 Recent commits:
-- HEAD (S2): warning-clean incremental build (`(void)` casts on 4 deliberate HIP
+- HEAD (S3b): actionable OOM errors + final-failure cleanup (9 Python files,
+  320+/17−, `.so` unchanged `6e459965…`); ACCEPT, bit-exact digest/KLD 0,
+  clean 0/45-module rollback and in-process retry OK. S3a (expandable segments
+  default-on) was tested and REJECTED (no commit; d0 PP −8.73%, hard HSA fault
+  risk near full GTT).
+- `6ece5161` (S2): warning-clean incremental build (`(void)` casts on 4 deliberate HIP
   error-consumption/OOM-cleanup sites + `-Wno-macro-redefined` in `hip_cflags()`)
   + docs; ACCEPT, plan-site 24 → 0 warnings, bit-exact, diagnostic-only.
 - `5e0d66f4` (S1): safe MoE group-width/concurrency clamp (`EXL3_MOE_SAFE_GROUP`,
@@ -77,7 +87,11 @@ Fix 1 baseline `c3e54cc2…` saved at `/tmp/opencode/s1_baseline.so` and
 at end for same-code A/B swapping).
 
 Key reports/plans: `/tmp/opencode/scout-stability-memory-audit.md` (ranked
-S1/S2/S3a/S3b stability/memory/OOM plan; ACTIVE),
+S1/S2/S3a/S3b stability/memory/OOM plan; S1/S2/S3b done, S3a rejected),
+`/tmp/opencode/verify-s3a-expandable-segments.md` (REJECT),
+`/tmp/opencode/impl-s3b-oom-errors.md`,
+`/tmp/opencode/verify-s3b-oom-errors.md` (ACCEPT),
+`/tmp/opencode/integrate-s3b-oom-errors.md`,
 `/tmp/opencode/impl-s2-warnings.md`,
 `/tmp/opencode/verify-s2-warnings.md` (ACCEPT),
 `/tmp/opencode/integrate-s2-warnings.md`,
@@ -212,6 +226,46 @@ near-ties. Report mean/median/max KLD and confident top-1.
     none expected).
   * Known limitation: full clean post-edit build not rerun (pre-edit was 802
     warnings); residual upstream/full-clean noise out of S2 scope, no blanket `-w`.
+- **S3a (`EXL3_EXPANDABLE_SEGMENTS=1` as gfx1152 default) — REJECTED (no commit;
+  keep default `0`, opt-in only)** (`/tmp/opencode/verify-s3a-expandable-segments.md`):
+   * Memory: SEQ=2304 frag 0.84 GiB/180 seg → 0.00 GiB/0 seg, torch reserved
+     17.07 → 16.29 GiB; SEQ=230400 reserved 21.57 → 21.33 GiB; load +3.81–4.96 s.
+     With +384 MiB GTT hold `=0` OOMs at `model_ls.py:603`, `=1` loads 22.14/22.35 GiB.
+   * Decisive perf: d0 PP2048/TG128, 6 interleaved order-reversed pairs (sclk
+     2836–2916, mclk 1000; ±5% clock caveat): PP mean −8.73% / median −8.18%
+     (clock-norm −8.67% / −8.15%), 6/6 negative (−5.7% to −15.1%); TG +0.75% mean
+     neutral. d16K spot PP −2.0%/−3.9%, TG −2.1%/−1.5% (noise).
+   * Failure mode: +512 MiB GTT hold `=1` hits `HSA_STATUS_ERROR_MEMORY_FAULT` /
+     SIGABRT 2/2 where `=0` fails cleanly 2/2. Digest `0f74b523…` identical 2+2;
+     default-off and `PYTORCH_*_ALLOC_CONF` precedence confirmed.
+- **S3b implemented, verified ACCEPT, committed** (details in
+  `doc/gfx1152-profile.md`): 9 Python files, 320+/17−, error-path only, **no `.so`
+  change** (`6e459965…`; `py_compile` OK; no new env vars). Adds `oom_context` /
+  `oom_error` / `format_device_headroom` in `exllamav3/util/memory.py`,
+  `alloc_cache_layer` in `cache/cache.py` and 4 call sites in
+  `modules/{attn,mla_attn,dsv4}.py`, `_autosplit_oom_message` + terminal
+  module/pinned/attached cleanup + `abort_deferred_load` in `model/model_ls.py`,
+  `_alloc_fused_scratch` in `modules/block_sparse_mlp.py`, and wrapped OOM paths
+  in `modules/qsa_indexer.py` / `modules/ple.py`.
+   * Messages: failing component, requested bytes, device total/free/allocated/
+     reserved/reusable/budget/transient/margin, cache layer bits/tokens/B-per-token,
+     approximate max feasible `max_seq_len` + shortfall, and hints (lower
+     `max_seq_len`, q8 KV `EXL3_CACHE_BITS=8` / `CacheLayer_quant` /
+     `cache_mode 8,8`, lower batch/scratch, `EXL3_EXPANDABLE_SEGMENTS=1` **only**
+     as opt-in with S3a caveats, close other GPU users). Type/cause preserved;
+     non-OOM errors unchanged.
+   * OOM paths: baseline left 44/45 (or 35/45) modules resident with bare error
+     and broke retry; S3b leaves **0/45** (259 MiB torch_alloc), chains
+     `from OutOfMemoryError`, `RETRY_OK` 2/2 at +384 MiB, also OK +448/+512 MiB
+     and SEQ=462848, no HSA fault at default `=0`; q8 and opt-in expandable-segments
+     +384 MiB long-context loads still succeed. Mock/real scratch OOM tests pass.
+   * Quality: digest `0f74b523…` byte-identical 3/3; cache-less 192-pos prefill
+     and teacher-forced 24-step decode KLD mean/median/max **0**, max abs diff **0**,
+     top-1/confident 100% (186/186, 23/23). No perf benchmark / speed claim.
+   * Caveats: max-seq-len estimate approximate (excludes fragmentation); reported
+     `free` is post-`free_mem()`; redundant pinned-child `unload()`; HIP hard faults
+     near full GTT uncatchable in Python; real (non-mock) OOM in `qsa_indexer`,
+     `ple`, `_load_single`, pinned attention, multi-device unmeasured.
 - Hy4.1 flash profiling report: `/tmp/opencode/hy_profile_report.md`.
   Decode trace (`/tmp/opencode/dec2-trace_kernel_trace.csv`): ~1034 launches/tok,
   92.8% GPU busy, 5.7 ms/tok host gap (7.2%), only 54 kernel names, top 10 =
@@ -273,17 +327,15 @@ near-ties. Report mean/median/max KLD and confident top-1.
 - **Completed**: stability / warnings / memory / OOM audit
   (`/tmp/opencode/scout-stability-memory-audit.md`), followed by **S1** safe MoE
   group-width/concurrency clamp (`5e0d66f4`) and **S2** compiler warning cleanup
-  (HEAD, 24 → 0 plan-site warnings); both implemented, built, ACCEPT verified and
-  committed. Active jobs: none. No GPU jobs running.
-- **Next step**: **S3a** validate/adopt `EXL3_EXPANDABLE_SEGMENTS=1` arch-gated on
-  gfx1152 (measured −0.69–0.84 GiB fragmentation; converts 230,400 FP16 load from
-  OOM to success at 21.62/22.35 GiB; PP2048/TG128 A/B still required before
-  flipping default) and **S3b** graceful OOM messages + final-failure cleanup
-  (`model_ls.py:603`, `block_sparse_mlp.py:1825,1871`, `qsa_indexer.py:774`,
-  `ple.py:574,604`), per `/tmp/opencode/scout-stability-memory-audit.md` §5.
-- **Then (user request, release phase only)**: prepare fork for public GitHub
-  repo `exllamav3-860M` — README/license/.gitignore/secret + large-file scan, clean
-  history check; **no push or PR until that release phase is explicitly run**.
+  (`6ece5161`, 24 → 0 plan-site warnings), and **S3b** (HEAD, actionable OOM
+  errors, 9 Python files); all implemented, ACCEPT verified and committed. **S3a**
+  (`EXL3_EXPANDABLE_SEGMENTS=1` default) was measured and **REJECTED** (opt-in
+  only). Active jobs: none. No GPU jobs running.
+- **Next step (explicit user request): public-repo release prep and publish** —
+  prepare fork for public GitHub repo `exllamav3-860M`: README/license/attribution
+  check, `.gitignore`, secret + private-path + large-binary/history audit, branch
+  and push plan. User gave **explicit approval to push for the release phase**;
+  push happens only in that release phase (not in tuning integration, no PR).
 - **Speed tuning paused**: `/tmp/opencode/roofline_fix_plan.md` (Fix 3 nontemporal
   loads, Fix 4 prefill wide tiles, Fix 6 async MoE tier planning, `lm_head`/U-single
   sweep) and audit-deferred speed items are **deferred** until further notice.
@@ -317,6 +369,10 @@ Dead ends already measured (do not repeat):
   LDS/direct GEMV cores; `EXL3_MOE_SHARED_STREAM=0`; `EXL3_MOE_FUSED_ROWS>512`
   or losing 64-row wide MoE tiles; KV 8-bit at 16K; `EXL3_GRAPHS=1`;
   `EXL3_ROCM_MOE_INT8=1`/`EXL3_RDNA_OCC_MAX=2` noise defaults.
+- **S3a `EXL3_EXPANDABLE_SEGMENTS=1` as gfx1152 default** (REJECT: −8.73% mean
+  d0 PP2048 across 6/6 interleaved pairs, +4–5 s load, hard
+  `HSA_STATUS_ERROR_MEMORY_FAULT`/SIGABRT 2/2 at +512 MiB GTT; keep default `0`,
+  opt-in only with caveats; `/tmp/opencode/verify-s3a-expandable-segments.md`).
 - Stability-audit dead ends (see `/tmp/opencode/scout-stability-memory-audit.md` §7):
   `EXL3_SPARSE_KV_SYSMEM=1` on this UMA host (blocked by `EXL3_HOST_MEM_RESERVE_MB`),
   `EXL3_ROCM_MOE_GROUP=4` as group-width workaround (overloaded decode grouping,
@@ -348,7 +404,8 @@ Useful llama.cpp fork docs for ideas: `/var/home/fine/gitclones/llama-cpp-860M`
   on :5000 must be idle; no builds/CPU-heavy work during a measurement; one GPU
   owner at a time. Saved `.so` backups in `/tmp/opencode`: `s2_baseline.so` /
   `exllamav3_ext.s1.so` (S1 `e47f0a72…`), `exllamav3_ext.s2.so` / `s2_new.so`
-  (installed S2 `6e459965…`), `exllamav3_ext.pre_uboost.so`
+  (installed S2 `6e459965…`, unchanged by Python-only S3b; also `s3b_baseline.so`),
+  `exllamav3_ext.pre_uboost.so`
   (baseline before Fix 1, sha `1bd65132…`), `s1_baseline.so` /
   `exllamav3_ext.uboost1.so` / `fix2a_baseline.so` (pre-S1 / Fix 1 baseline,
   sha `c3e54cc2…`),

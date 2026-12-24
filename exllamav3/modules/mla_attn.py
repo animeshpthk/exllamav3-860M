@@ -2,6 +2,7 @@ from __future__ import annotations
 from typing_extensions import override
 import torch
 from ..util.device_copy import to_device
+from ..cache.cache import alloc_cache_layer
 from ..model.config import Config
 from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2
@@ -423,7 +424,7 @@ class MLAttention(Module):
             return
 
         for cl in self.cache_layers:
-            cl.alloc(device)
+            alloc_cache_layer(cl, device)
         for rl in self.recurrent_layers:
             rl.alloc(device)
 

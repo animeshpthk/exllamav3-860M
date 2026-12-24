@@ -403,9 +403,9 @@ the ±5% clock/thermal noise band (sclk ramps 720→3000 MHz).
 **Caveats / follow-ups:** CUDA `#else` branch and per-knob logits KLD for newly
 unblocked diagnostic geometries unmeasured; legacy `EXL3_ROCM_MOE_GROUP=1` now also sets
 prefill width 1 (`max_conc=8`, `grid(1,1,8)`) with unmeasured prefill throughput. Audit
-follow-ups **S3a** (`EXL3_EXPANDABLE_SEGMENTS=1` arch-gated adoption; already measured
-−0.69–0.84 GiB fragmentation and 230,400 FP16 load fix, PP/TG A/B pending), **S3b**
-(graceful OOM messages / final-failure cleanup) remain. Speed work from
+follow-ups **S3a** (`EXL3_EXPANDABLE_SEGMENTS=1` gfx1152 default — **REJECTED**,
+see below; opt-in only) and **S3b** (graceful OOM messages / final-failure cleanup —
+**ACCEPTED**, see below) are resolved. Speed work from
 `/tmp/opencode/roofline_fix_plan.md` is deferred.
 
 ## Stability Fix S2: compiler warning cleanup (2026-12-24)
@@ -463,5 +463,98 @@ from build metadata despite identical host `.text`.
 top-1 / confident top-1 **100%** (186/186 prefill, 23/23 decode). Import-isolated
 `env -u PYTHONPATH` + `.so` sha assertions on every arm swap; installed `.so`
 restored to `6e459965…` after verifier gates. Residual upstream/full-clean warning
-noise remains a known limitation; **S3a** (expandable-segments validation/adoption)
-and **S3b** (graceful OOM messages + final-failure cleanup) are next.
+noise remains a known limitation. S3a (expandable-segments, rejected as default)
+and S3b (graceful OOM messages + final-failure cleanup, accepted) follow below.
+
+## Stability Fix S3a (REJECTED): `EXL3_EXPANDABLE_SEGMENTS=1` as gfx1152 default (2026-12-24)
+
+Verifier `/tmp/opencode/verify-s3a-expandable-segments.md` (**REJECT**; no source
+change, `EXL3_EXPANDABLE_SEGMENTS` stays default `0` on ROCm/gfx1152, retained as
+an opt-in long-context capacity lever). Same-build env-knob A/B, installed `.so`
+`6e459965…` unchanged, TabbyAPI idle, one GPU job at a time.
+
+**Memory win (real but narrow):** at SEQ=2304, fragmented `inactive_split`
+0.84 GiB / 180 segments → **0.00 GiB / 0 segments**, torch reserved 17.07 →
+16.29 GiB, load +3.81 s (24.72 → 28.53 s). At SEQ=230400 FP16 reserved 21.57 →
+21.33 GiB, load +4.96 s (29.18 → 34.14 s). Under an extra committed 384 MiB GTT
+hold, `=0` OOMs cleanly at `model_ls.py:603` while `=1` loads at 22.14/22.35 GiB
+(0.22 GiB free). Under +512 MiB GTT hold `=0` fails cleanly 2/2, but `=1` hits
+`HSA_STATUS_ERROR_MEMORY_FAULT` / `torch.AcceleratorError` / `SIGABRT` **2/2**
+(`exl3_gemm_kernel<8,...>`), a worse uncatchable failure mode.
+
+**Decisive throughput regression (d0 PP2048/TG128):** 12 runs in 6 interleaved
+order-reversed pairs (`bench_uboost_steady.py 2048 128`, SEQ=2560, sclk 2836–2916
+MHz, mclk 1000, no arm bias; ±5% single-pair clock caveat):
+`=1` vs `=0` PP mean **−8.73%** / median **−8.18%** (clock-normalized −8.67% /
+−8.15%), **6/6 pairs negative** (−5.67% to −15.09%, all outside the noise band).
+TG +0.75% mean neutral. d16K spot check (2 reversed pairs, SEQ=18432): PP
+−2.02%/−3.89%, TG −2.05%/−1.52% — within noise; the d0 PP loss appears
+concentrated in the first large prefill/VA-page-mapping phase.
+
+**Correctness / env behavior:** greedy 24-token digest `0f74b523…` byte-identical
+2+2; `=0`/unset leaves allocator settings empty, `=1` sets
+`expandable_segments:True`, explicit `PYTORCH_HIP_ALLOC_CONF` /
+`PYTORCH_ALLOC_CONF` takes precedence (all confirmed). No KLD run
+(allocator-only, bit-exact digest). **Verdict:** ~9% d0 prefill loss plus hard
+HSA fault risk near full GTT outweigh the ~0.84 GiB fragmentation saving; do not
+flip the default. Advertise `=1` only as an opt-in trade-off with both caveats
+(S3b's error hints follow this rule).
+
+## Stability Fix S3b (ACCEPTED): actionable OOM errors + final-failure cleanup (2026-12-24)
+
+Implementer `/tmp/opencode/impl-s3b-oom-errors.md`, verifier
+`/tmp/opencode/verify-s3b-oom-errors.md` (**ACCEPT**). Python-only, 9 files,
+320 insertions / 17 deletions, **no `.so` change** (`6e459965…` unchanged; no
+rebuild, `py_compile` OK; no new env vars, no compile gate, no success-path GPU
+sync). Files: `exllamav3/util/memory.py` (`is_oom_error`,
+`format_device_headroom`, `oom_error`, `oom_context`, `CACHE_OOM_HINTS`,
+`SCRATCH_OOM_HINTS`), `exllamav3/cache/cache.py` (`alloc_cache_layer`),
+`exllamav3/modules/{attn,mla_attn,dsv4}.py` (4 `cl.alloc` sites),
+`exllamav3/model/model_ls.py` (`_autosplit_oom_message`, `_load_single` +
+`abort_deferred_load`, pinned-attention OOM, terminal `_load_autosplit_body`
+cleanup), `exllamav3/modules/block_sparse_mlp.py` (`_alloc_fused_scratch` at
+3 FUSED_DET `torch.empty` sites), `exllamav3/modules/qsa_indexer.py`
+(dequant-window `kd`/`vd`), `exllamav3/modules/ple.py` (slab `delta` /
+`conv_stream`).
+
+**Mechanism:** allocation failures are enriched with failing component, requested
+bytes, device total/free/allocated/reserved/reusable/budget/largest transient/
+margin, cache layer type/kv bits/tokens/B-per-token, an approximate max feasible
+`max_seq_len` + shortfall, and remediation hints (lower `max_seq_len`, q8 KV via
+`EXL3_CACHE_BITS=8` / `CacheLayer_quant` / `cache_mode 8,8`, lower batch /
+`EXL3_PREFILL_SUB_CHUNK` / `EXL3_MOE_FUSED_DET=0`, `EXL3_EXPANDABLE_SEGMENTS=1`
+**only** as opt-in with S3a's ~9% d0 PP regression and hard HSA fault caveats,
+close other GPU users, tighter `EXL3_AUTOSPLIT_MARGIN_MB` /
+`EXL3_AUTOSPLIT_PREPARE=0`). Original exception type and `__cause__` are
+preserved (`raise type(original)(msg) from original`); non-OOM errors pass
+through untouched. Terminal autosplit failure now builds the message before
+unloading all placed/pinned/attached modules + `free_mem()`, so an in-process
+small-cache retry can succeed.
+
+**OOM-path evidence (baseline HEAD tree vs new, same `.so`, +384/448/512 MiB GTT
+hold or SEQ=462848 FP16):** baseline left 44/45 (or 35/45) modules resident with
+bare `RuntimeError: Insufficient VRAM in split for model and cache` and broke
+in-process retry; S3b leaves **0/45 modules** (259 MiB torch_alloc), chains
+`from OutOfMemoryError`, and `RETRY_OK` (`rc=0`) in all pressure cases with no
+HSA fault at default `EXL3_EXPANDABLE_SEGMENTS=0`. q8 KV (+384 MiB) and opt-in
+`EXL3_EXPANDABLE_SEGMENTS=1` (+384 MiB) long-context loads still succeed. Mock
+and real `Generator` allocation failures verify component/bytes/hints and
+type+cause preservation, and non-OOM errors pass unchanged.
+
+**Correctness gates:** greedy 24-token digest `0f74b52300a6151f…` byte-identical
+3/3; cache-less 192-pos prefill (192, 248077) and teacher-forced 24-step decode
+(24, 248077) baseline-vs-new KLD mean/median/max **0**, max abs diff **0**,
+top-1 / confident top-1 **100%** (186/186, 23/23). No perf benchmark or speed
+claim (error-path-only; no kernel, launch, allocator or env-default change).
+
+**Caveats / follow-ups:** estimated max feasible `max_seq_len` is approximate
+(headroom minus largest transient and `EXL3_AUTOSPLIT_MARGIN_MB`, divided by
+cache B/token; excludes allocator fragmentation and future transient variation);
+reported `free` is post-`free_mem()`, not the exact failing instant; pinned-child
+`unload()` is called redundantly (idempotent in base `Module`); `is_oom_error()`
+has an `"out of memory"` substring fallback; `EXL3_CACHE_BITS=8` is a
+benchmark/TabbyAPI knob, not read by core `exllamav3`; HIP hard faults near full
+GTT (especially with opt-in `EXL3_EXPANDABLE_SEGMENTS=1`) are not Python
+exceptions and cannot be caught. Real (non-mock) OOM in `qsa_indexer`,
+`ple`, `_load_single`, pinned attention and multi-device autosplit remain
+unmeasured.

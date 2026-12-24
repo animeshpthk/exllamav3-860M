@@ -155,6 +155,30 @@ class CacheLayer(ABC):
         pass
 
 
+def alloc_cache_layer(layer: CacheLayer, device: torch.device):
+    """
+    Allocate one cache layer's storage, enriching allocation OOM with the layer's config,
+    requested size and device headroom. No work beyond the normal alloc on the success path.
+    """
+    from ..util.memory import CACHE_OOM_HINTS, oom_context
+    attn = getattr(layer, "attention", None)
+    layer_name = getattr(attn, "layer_idx", "?")
+    k_bits = getattr(layer, "k_bits", 16)
+    v_bits = getattr(layer, "v_bits", 16)
+    try:
+        nbytes = int(layer.storage_size() + layer.overhead_size())
+    except (TypeError, ValueError):
+        nbytes = None
+    with oom_context(
+        f"KV cache layer {layer_name} ({type(layer).__name__}, k/v={k_bits}/{v_bits} bits, "
+        f"max_num_tokens={layer.max_num_tokens})",
+        device = device,
+        requested_bytes = nbytes,
+        hints = (f"lower max_seq_len / cache max_num_tokens (currently {layer.max_num_tokens})",) + CACHE_OOM_HINTS[1:],
+    ):
+        layer.alloc(device)
+
+
 class Cache:
 
     def __init__(

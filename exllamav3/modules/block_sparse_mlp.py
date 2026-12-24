@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 from ..model.config import Config
 from ..util.device_copy import host_to_device
+from ..util.memory import SCRATCH_OOM_HINTS, oom_context
 from ..util.tensor import to2
 from . import Module, Linear
 from .multilinear import MultiLinear
@@ -25,6 +26,18 @@ from .block_sparse_mlp_routing import (
     routing_std, routing_std_bias, routing_ds3, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
     _routing_buffers, _gate_t, _esb_h,
 )
+
+def _alloc_fused_scratch(key, device, slots, cols, what):
+    """Allocate FUSED_DET fp32 scratch with actionable OOM context (error path only)."""
+    nbytes = slots * cols * 4
+    with oom_context(
+        f"block_sparse_mlp {key} FUSED_DET {what} ({slots} slots x {cols} rows fp32)",
+        device = device,
+        requested_bytes = nbytes,
+        hints = SCRATCH_OOM_HINTS,
+    ):
+        return torch.empty((slots, cols), dtype = torch.float, device = device)
+
 
 # Row capacity of the fused MoE kernel's per-group temp buffers (experts with more assigned
 # rows take the reconstruct paths); EXL3_MOE_FUSED_ROWS overrides for tuning sweeps (per-backend
@@ -1822,7 +1835,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             expert_start = torch.cumsum(expert_count, 0) - expert_count
                             tables = torch.stack([expert_start, expert_start, (expert_count > 0).long()])
                         n_slots = fused_total
-                        scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+                        scratch = _alloc_fused_scratch(self.key, y.device, max(n_slots, 1), y.shape[1], "slot scratch")
                     else:
                         E1 = len(expert_count_list)
                         starts_np = np.concatenate(([0], np.cumsum(cnt[:-1]))).astype(np.int64)
@@ -1868,7 +1881,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                             if fused_total:
                                 fused_tbl = all_tbls[1:3]
                             wave_tbls = all_tbls[wave_row0:]
-                            scratch = torch.empty((max(max_wave_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+                            scratch = _alloc_fused_scratch(self.key, y.device, max(max_wave_slots, 1), y.shape[1], "wave scratch")
                         else:
                             base = np.zeros(E1, dtype = np.int64)
                             kind = np.zeros(E1, dtype = np.int64)
@@ -1884,7 +1897,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                     base[e] = n_slots + offs[b]; kind[e] = 2
                                 n_slots += rows_g
                             tables = host_to_device(torch.from_numpy(np.stack([base, starts_np, kind])), y.device)
-                            scratch = torch.empty((max(n_slots, 1), y.shape[1]), dtype = torch.float, device = y.device)
+                            scratch = _alloc_fused_scratch(self.key, y.device, max(n_slots, 1), y.shape[1], "slot scratch")
 
                 fused_scratch = (scratch[:fused_total] if wave_mode else scratch) if scratch is not None else None
                 fused_base = fused_tbl[0] if wave_mode and fused_tbl is not None else (tables[0] if tables is not None else None)
