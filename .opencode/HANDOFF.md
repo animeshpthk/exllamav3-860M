@@ -1,6 +1,6 @@
 # HANDOFF — exllamav3 gfx1152 tuning fork
 
-Updated: 2026-12-24 (Fix 1 U-boost measured; 5-role Hy4.1 orchestration config).
+Updated: 2026-12-24 (Fix 1 U-boost measured; 5-role Hy4.1 orchestration config committed at `7c205bcb`).
 
 ## Compaction block (read this first after a fresh context)
 
@@ -17,13 +17,18 @@ deliverables and workflow rules live in `AGENTS.md`,
 them instead of duplicating work in the orchestrator context.
 
 Repo: `/var/home/fine/AI-slop/exllamav3/exllamav3`, branch `gfx1152-tuning`,
-HEAD `9db7015f` (last code commit; roles/docs commit follows this update).
+HEAD `7c205bcb` (roles/config commit: thin DeepSeek dispatcher + fresh Hy4.1
+scout/implementer/verifier/integrator roles and relative edit grant fix;
+roles workflow ready). Last code commit `9db7015f` (Fix 1 `EXL3_GEMV_U_BOOST`).
 Model: `/var/home/fine/AI-slop/exllamav3/models/Qwen4-35B-A3B-EXL3-KFC-3.50bpw`.
 Hardware: AMD Radeon 860M, gfx1152, 8 CU / 4 WGP, 22.35 GiB GTT, ROCm 10.2
 (torch 2.13.0+rocm10.0.0 in `/var/home/fine/AI-slop/exllamav3/venv`).
 Active jobs: none. No GPU jobs running; one GPU owner at a time, TabbyAPI idle.
+Next step: launch fresh `hy4-scout`/`hy4-implementer` per
+`/tmp/opencode/roofline_fix_plan.md` (Fix 2+).
 
 Recent commits:
+- `7c205bcb` config: thin DeepSeek dispatcher + fresh Hy4.1 scout/implementer/verifier/integrator roles (relative edit grant fix); roles workflow ready.
 - `9db7015f` rocm: Fix 1 `EXL3_GEMV_U_BOOST` — deeper GEMV k-tile pipeline,
   +2–3% steady decode (sclk-normalized +2.88% mean), bit-exact digest/KLD 0,
   trace notes below.
@@ -169,13 +174,14 @@ near-ties. Report mean/median/max KLD and confident top-1.
 - **Completed**: Fix 1 U-pipeline boost — implemented, built, bit-exact quality
   gates passed, interleaved A/B measured (+2–3% steady decode, not scout's
   +7–13% estimate; see current state above).
-- **Active**: 5-role agent config/docs alignment (AGENTS.md, SKILL.md,
-  `.opencode/agents/*.md`, this HANDOFF) — no code/build/GPU changes;
-  main `.so` remains Fix 1 `9db7015f` / `c3e54cc2…`. No active GPU jobs.
+- **Completed**: 5-role agent config/docs alignment (`7c205bcb`: AGENTS.md,
+  SKILL.md, `.opencode/agents/*.md`, this HANDOFF) — no code/build/GPU changes;
+  roles workflow ready; main `.so` remains Fix 1 `9db7015f` / `c3e54cc2…`.
+  Active jobs: none. No GPU jobs running.
 - **Next iteration**: launch a fresh `hy4-scout` (or `hy4-implementer` if an
-  approved plan exists) from `/tmp/opencode/roofline_fix_plan.md`, then fresh
-  `hy4-verifier` and `hy4-integrator` per the role workflow above. Candidates
-  in plan order:
+  approved plan exists) per `/tmp/opencode/roofline_fix_plan.md` (Fix 2+),
+  then fresh `hy4-verifier` and `hy4-integrator` per the role workflow above.
+  Candidates in plan order:
   1. **Fix 2** — MoE down epilogue fence -> release/acquire atomics / split-K
      retune (`exl3_gemv_kernel_rdna.cuh:783-889`,
      `exl3_gemv_multirow_rdna.cu:2101-2134`), +1–4% decode.
