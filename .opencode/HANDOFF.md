@@ -63,6 +63,31 @@ near-ties. Report mean/median/max KLD and confident top-1.
     All rc=0; upstream loads mixed-K via dense per-expert fallback. Upstream
     reproduces documented pre-fix baseline (~345/11.7 T/s d0), validating the
     arm. This restores the earlier WMMA-routing + option-B story end-to-end.
+- Roofline / fix plan from fresh scout: `/tmp/opencode/roofline_fix_plan.md`.
+  Key corrections: steady decode is depth-invariant (52.56 vs 52.75 ms/tok) and
+  d0 depth gain was cold-start amortization (8-token warm lifts 13→19.6 T/s);
+  active weights ~2627 MB/tok (HC 682, lm_head 509, other dense 1007, experts
+  429) ≈ llama.cpp 2.659 GB; active BW ~53 GB/s (53% read roof) vs llama ~76;
+  prefill `exl3_moe_kernel` ~2.67 TF (~62% of 4.34 TF FP16 WMMA roof), grid
+  8 blocks = hardware 2-block/WGP limit, so prior occupancy estimate was wrong.
+- **Fix 1 implemented (this commit)**: `EXL3_GEMV_U_BOOST` (default 1,
+  compile-time `-DEXL3_GEMV_U_BOOST=0` restores old table) in
+  `exllamav3_ext/rocm/quant/exl3_gemv_tiles_rdna.cuh` raises `U` pipeline depth:
+  splitk T=2 bits≤3/≥4 2/1→3/2, T=1 ≤3/4-6/7-8 →4/3/2; single bits≤6/7-8 →
+  4/2 (bits4 2→4). Built in steambox (27 TUs, exit 0; `.so` sha256 `c3e54cc2…`,
+  build log `build/build_uboost.log`).
+  * Quality vs baseline `.so` (`1bd65132…`): greedy 24-token digest identical;
+    cache-less 192-pos prefill logits max abs diff 0 / KLD 0; teacher-forced
+    24-step decode logits max abs diff 0 / KLD 0; top-1 100%.
+  * Same-code `.so` swap A/B, warm steady harness
+    `/tmp/opencode/bench_uboost_steady.py` PP2048/TG128 d0, 4 interleaved pairs:
+    base/boost raw pairs +5.16%, +2.36%, +1.84%, −0.15% (mean +2.30%, median
+    +2.10%); sclk-normalized mean +2.88%, median +2.54%; ~2.99 GHz pairs 20.11
+    @2995→20.48@2990 (+1.84%) and 20.22@2997→20.19@2988 (−0.15%). Prefill
+    unchanged within noise. Trace (`/tmp/opencode/uboost_trace_*`): dense
+    GEMV single/splitk and lm_head improve ~20–44% with no spills; mixed MoE
+    gate/up flat and VGPR 64→88, down −4%. Net +2–3% decode, less than scout's
+    +7–13% estimate.
 - Hy4.1 flash profiling report: `/tmp/opencode/hy_profile_report.md`.
   Decode trace (`/tmp/opencode/dec2-trace_kernel_trace.csv`): ~1034 launches/tok,
   92.8% GPU busy, 5.7 ms/tok host gap (7.2%), only 54 kernel names, top 10 =
@@ -105,21 +130,23 @@ near-ties. Report mean/median/max KLD and confident top-1.
 
 ## Active job / next steps
 
-- **Completed**: upstream-vs-fixes benchmark (`/tmp/opencode/upstream_vs_fixes_bench.md`,
-  raw logs/results in `/tmp/opencode`; upstream worktree at
-  `/tmp/opencode/exllav3_upstream`). Repo clean, `.so` untouched.
-- **Completed**: corrected upstream-vs-fixes benchmark
-  (`/tmp/opencode/upstream_vs_fixes_bench_valid.md`, raw logs
-  `/tmp/opencode/bench_valid_*.log`, JSONL `bench_valid_results.jsonl`).
-- **Running**: fresh `hy4-scout` (Hy4.1 flash) fix-discovery subagent using
-  the valid benchmark + `/tmp/opencode/hy_profile_report.md` + source audit to
-  produce implementation-ready roofline fixes. Deliverable
-  `/tmp/opencode/roofline_fix_plan.md`.
-- The earlier fix scout (`ses_d58a6343bffev2XQz4bxO0MQNK`) was interrupted
-  because it had been launched on the invalid benchmark; discard partial output.
-- After it returns: orchestrator validates the report, picks the first concrete
-  fix, implements/builds in distrobox, runs digest + KLD gates and interleaved
-  A/B, commits with evidence, updates docs/HANDOFF.
+- **Completed**: valid upstream-vs-fixes benchmark
+  (`/tmp/opencode/upstream_vs_fixes_bench_valid.md`); repo clean.
+- **Completed**: fixed scout plan `/tmp/opencode/roofline_fix_plan.md`.
+- **Completed**: Fix 1 U-pipeline boost implemented, built, bit-exact quality
+  gates passed, A/B measured (see current state above). No active GPU jobs.
+- **Next**: pick next concrete fix from the plan. Candidates in order:
+  1. MoE down epilogue fence -> release/acquire atomics / split-K retune
+     (`exl3_gemv_kernel_rdna.cuh:783-889`, `exl3_gemv_multirow_rdna.cu:2101-2134`),
+     +1–4% decode.
+  2. Nontemporal/evict-first weight loads (`hc_mix.cu:679-690`,
+     `exl3_gemv_tiles_rdna.cuh:492`), +1–3% decode or regress; env-gate.
+  3. Prefill K=5.0 / 32–48-row MoE tiles (`exl3_moe_kernel.cuh:96-151`),
+     +1.5–3.5% prefill.
+  4. Group-width crash fix (`exl3_moe.cu:223-231,645-655`, num_sms=4 vs
+     MOE_SMS_PER_EXPERT=8) to unblock MOE_BPS/PIPE diagnostics; 0% direct.
+  5. Async/device-side MoE tier planning preserving wide tiles, +2–6% prefill.
+  6. Optional U-single bits7–8 sweep (lm_head) post Fix 1.
 
 Ranked levers (from hy profile):
 1. **Mixed MoE decode kernels** (14.85 ms/tok, 426 MB/tok at ~29 GB/s = ~43% roof
@@ -167,7 +194,9 @@ Useful llama.cpp fork docs for ideas: `/var/home/fine/gitclones/llama-cpp-860M`
   (trace CSV rows are timestamp-sorted; grid fields are workitems).
 - GPU clock ramps 720→3000 MHz; single-pair deltas under ~8% are noise. TabbyAPI
   on :5000 must be idle; no builds/CPU-heavy work during a measurement; one GPU
-  owner at a time. Saved `.so` backups in `/tmp/opencode`: `exllamav3_ext.tuned.so`
-  (pre-option-B dense/WMMA), `exllamav3_ext.mixedk1.so` (stage 1),
-  `exllamav3_ext.mixedk2.so` (stage 2). Note old `.so` signatures lack the
-  newer Python kwargs; prefer same-build env knob A/B (`EXL3_MIXED_K_FUSED=0`).
+  owner at a time. Saved `.so` backups in `/tmp/opencode`: `exllamav3_ext.pre_uboost.so`
+  (baseline before Fix 1, sha `1bd65132…`), `exllamav3_ext.uboost1.so` (Fix 1,
+  sha `c3e54cc2…`), `exllamav3_ext.tuned.so` (pre-option-B dense/WMMA),
+  `exllamav3_ext.mixedk1.so`, `exllamav3_ext.mixedk2.so`. Fix-1 A/B swapped
+  these two `.so`s (Python API unchanged); old pre-mixed-k signatures lack
+  newer Python kwargs, so prefer same-build env knob A/B (`EXL3_MIXED_K_FUSED=0`).

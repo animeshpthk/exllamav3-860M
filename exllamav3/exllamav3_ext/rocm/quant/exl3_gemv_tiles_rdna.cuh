@@ -693,6 +693,14 @@ __device__ __forceinline__ void exl3_gemv_dot_tile_tiles
 #ifndef EXL3_HALF_U_T1
 #define EXL3_HALF_U_T1 4
 #endif
+
+// Deeper k-tile load pipeline for the RDNA tiles core (-DEXL3_GEMV_U_BOOST=0
+// restores the previous U table). U only controls how many k-tiles' loads are
+// issued before the first decode; exl3_tiles_step still decodes and accumulates
+// in k order, so the fdot2 sequence and final values are unchanged.
+#ifndef EXL3_GEMV_U_BOOST
+#define EXL3_GEMV_U_BOOST 1
+#endif
 template <int KA, int M, int T>
 __device__ __forceinline__ constexpr int exl3_tiles_u_half_splitk()
 {
@@ -708,8 +716,13 @@ __device__ __forceinline__ constexpr int exl3_tiles_u_splitk()
 #if defined(__gfx1151__) || defined(__gfx1150__) || 1   /* all RDNA */
     if constexpr (Exl3Width<bits>::half) return exl3_tiles_u_half_splitk<Exl3Width<bits>::ka, M, T>();
     if constexpr (M >= 8) return 1;
+#if EXL3_GEMV_U_BOOST
+    if constexpr (T >= 2) return (bits <= 3) ? 3 : 2;
+    return (bits <= 3) ? 4 : (bits <= 6 ? 3 : 2);
+#else
     if constexpr (T >= 2) return (bits <= 3) ? 2 : 1;
     return (bits <= 3) ? 4 : (bits <= 6 ? 2 : 1);
+#endif
 #endif
 }
 
@@ -717,5 +730,9 @@ template <int bits>
 __device__ __forceinline__ constexpr int exl3_tiles_u_single()
 {
     if constexpr (Exl3Width<bits>::half) return 4;
+#if EXL3_GEMV_U_BOOST
+    return (bits <= 6) ? 4 : 2;
+#else
     return (bits <= 3) ? 4 : (bits == 4 ? 2 : (bits <= 6 ? 4 : 1));
+#endif
 }

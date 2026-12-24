@@ -193,3 +193,85 @@ Same-build A/B, interleaved (dense = `EXL3_MIXED_K_FUSED=0`):
 +6.4% prefill, +44% decode.  16K-depth single-pair spot check (PP512 TG64
 @ d16384): prefill 207.3 -> 214.4 T/s (+3.4%), decode 9.3 -> 14.3 T/s (+54%).
 Dense absolute rates drifted lower this session; compare paired deltas only.
+
+## Clean upstream comparison, corrected roofline and U-pipeline decode fix (2026-12-24)
+
+### Clean upstream vs our fixes, import-isolated
+
+After an initial run was invalidated (the venv editable-install `.pth` shadowed
+`sys.path.append`, so both arms had loaded our build), the corrected benchmark
+used `sys.path.insert(0, expected_root)` plus assertions on
+`exllamav3.__file__` and `exllamav3_ext.__file__`; all 10 runs verified distinct
+paths and `.so` sha256s (`d5a0b55b…` upstream vs `1bd65132…` ours), `env -u
+PYTHONPATH`, interleaved order `U,O,O,U` at d0/d16K and `U,O` at d64K.
+
+| depth | PP2048 upstream → ours | PP Δ | TG128 upstream → ours | TG Δ |
+|---:|---|---:|---|---:|
+| 0 | 344.7 → 483.8 T/s | +40.4% | 11.60 → 16.60 T/s | +43.1% |
+| 16384 | 312.7 → 406.3 T/s | +29.9% | 11.90 → 19.15 T/s | +60.9% |
+| 65536 | 294.1 → 378.4 T/s | +28.7% | 11.90 → 18.70 T/s | +57.1% |
+
+Paired tail-20s sclk ~2.90–2.96 GHz with no bias toward ours; upstream
+reproduced the prior pre-fix baseline (~345/11.7 T/s at d0). Report:
+`/tmp/opencode/upstream_vs_fixes_bench_valid.md`.
+
+### Depth-warmup and roofline corrections
+
+- Depth gain in `profile_igpu.py` is cold-start amortization, not algorithmic
+  depth scaling: steady decode is 52.56 ms/tok at d0 vs 52.75 ms/tok at d16K
+  (~19.0 T/s, ±0.4%); an 8-token warm decode in the same process lifts d0
+  TG128 from ~13 T/s to 19.64 T/s. Recent llama.cpp rows are steady-state; the
+  true steady-state decode gap was ~18–20%, not 30%.
+- Exact active weight traffic is ~2627 MB/tok (HC 682, `lm_head` 509, other
+  dense 1007, routed experts 429), essentially equal to llama.cpp's PMU
+  2.659 GB. At boost, active bandwidth is ~53 GB/s (~53% of the 101.4 GB/s read
+  roof) vs llama.cpp ~76 GB/s.
+- Prefill `exl3_moe_kernel` is ~2.67 TF at boost (~62% of the 4.34 TF FP16 WMMA
+  roof), with grid 8 blocks = 2 blocks/WGP × 4 WGPs, already the hardware
+  2-block/WGP limit. The earlier 10–15% "occupancy" prefill estimate was not
+  supported; realistic MoE prefill gain is ~1.5–3.5% from wide tiles.
+- Ranked deficits: dense non-HC/non-lm_head GEMVs ~16.3 ms/tok / 1007 MB (61%
+  roof), mixed MoE gate/up+down ~10.2 ms/tok / 429 MB (42% roof), HC ~8.8 ms /
+  682 MB (76%), `lm_head` ~6.0 ms / 509 MB (83%). Scout plan:
+  `/tmp/opencode/roofline_fix_plan.md`.
+
+### Fix 1: deeper GEMV k-tile pipeline (`EXL3_GEMV_U_BOOST`)
+
+`exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_tiles_rdna.cuh` raises the compile-time
+`U` table in `exl3_tiles_u_splitk` / `exl3_tiles_u_single` (default
+`EXL3_GEMV_U_BOOST=1`; `-DEXL3_GEMV_U_BOOST=0` restores the old table):
+
+| path | old U | boosted U |
+|---|---|---|
+| split-K, T=2, bits ≤3 / ≥4 | 2 / 1 | 3 / 2 |
+| split-K, T=1, bits ≤3 / 4–6 / 7–8 | 4 / 2 / 1 | 4 / 3 / 2 |
+| single-warp, bits ≤6 / 7–8 | 4 (bits 4: 2) / 1 | 4 / 2 |
+
+`U` only controls how many k-tiles' loads are issued before decoding;
+`exl3_tiles_step` still decodes and accumulates in k order, so results are
+bit-identical. Verified vs baseline build (`1bd65132…`, before this change):
+greedy 24-token digest identical; cache-less 192-position prefill logits KLD
+mean/median/max 0, max abs diff 0; teacher-forced 24-step decode logits KLD 0,
+max abs diff 0; top-1 100%. Build in steambox rebuilt 27 TUs, exit 0, new `.so`
+sha256 `c3e54cc2…` (`build/build_uboost.log`).
+
+Interleaved same-code `.so` swap A/B with a warm steady decode harness
+(`/tmp/opencode/bench_uboost_steady.py`, PP2048/TG128 d0, 16-token warm decode,
+in-process sclk sampling):
+
+| pair | order | base TG128 @ sclk | boost TG128 @ sclk | raw Δ | sclk-normalized Δ |
+|---:|---|---:|---:|---:|---:|
+| 1 | base, boost | 17.43 @ 2298 MHz | 18.33 @ 2274 MHz | +5.16% | +6.27% |
+| 2 | boost, base | 17.40 @ 2298 MHz | 17.81 @ 2282 MHz | +2.36% | +3.07% |
+| 3 | base, boost | 20.11 @ 2995 MHz | 20.48 @ 2990 MHz | +1.84% | +2.01% |
+| 4 | base, boost | 20.22 @ 2997 MHz | 20.19 @ 2988 MHz | −0.15% | +0.15% |
+
+Mean raw +2.30% (median +2.10%), mean sclk-normalized +2.88% (median +2.54%);
+at matched ~2.99 GHz the gain is small (+1.84% / −0.15%, mean +0.85%).
+Prefill unchanged within noise (only decode GEMV paths use these tables).
+The scout's +7–13% estimate was optimistic: kernel traces show dense GEMV
+single/splitk and `lm_head` improve ~20–44% (e.g. `exl3_gemv_dot_kernel<8>`
+mean 7.34 → 5.64 ms, VGPR 32→40; `exl3_gemv_mr_dot_single<5>` 130.8 → 73.6 µs,
+VGPR 40→64; no scratch spills), while mixed MoE gate/up is flat (165.0 →
+165.1 µs) and its VGPR rises 64→88, down improves ~4%. Net decode gain is a
+modest +2–3%. Kept default on: bit-exact, no regression, small positive win.
