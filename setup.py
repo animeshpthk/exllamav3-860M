@@ -73,6 +73,7 @@ sources = [
 
 if hip:
     cuda_flags.use_rocm_sdk_devel(cpp_extension)
+    cuda_flags.patch_hip_ninja_file_writer(cpp_extension)
     extra_cflags += cuda_flags.hip_include_flags(sources_dir)
     extra_cuda_cflags += cuda_flags.hip_include_flags(sources_dir)
 
