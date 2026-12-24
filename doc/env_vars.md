@@ -481,7 +481,8 @@ whose per-target resource accounting is not reliable (gfx1150 reports more block
 LDS holds for these kernels, and the barrier then deadlocks with the GPU at 100%). The default
 clamps grids to one block per WGP, which is what the API returns anyway for the regular shapes on
 gfx1100 and gfx1201. Set higher to allow more blocks per WGP, or `0` to trust the API. The fused
-MoE kernel has its own bound (`EXL3_ROCM_MOE_BPS=1` forces one block per WGP there).
+MoE kernel has its own bound (`EXL3_ROCM_MOE_BPS=1` forces one block per WGP there) plus the
+co-residency clamps of `EXL3_MOE_SAFE_GROUP` below.
 
 ### `EXL3_ROCM_MOE_INT8` (ROCm; default: `1` on RDNA4 (gfx12), `0` on RDNA3 (gfx11))
 
@@ -504,6 +505,51 @@ Print every GEMM autotune candidate (shape, LDS, blocks per WGP before and after
 and synchronize after each probe and measurement launch, naming it first, so a launch that never
 completes is identified instead of hanging silently. Autotune-only; it does not affect tuned
 launches.
+
+### `EXL3_MOE_SAFE_GROUP` (default: `1`)
+
+Clamp the fused MoE group width, concurrency and launch grid to the device's co-resident
+block slots so the spinning `group_barrier` cannot deadlock and small devices never get
+zero-sized expert buffers. Set to `0` to restore the old unclamped behavior (for A/B of
+this safety fix). With the default `1`:
+
+- `EXL3_ROCM_MOE_GROUP` is parsed with a checked integer (malformed or `< 1` values fall
+  back to `MOE_SMS_PER_EXPERT = 8`) and clamped to `[1, 32]`.
+- `exl3_moe_max_concurrency()` is floored at `1` on ROCm and CUDA.
+- On ROCm the launch grid is bounded by `slots = num_sms * bps`:
+  `effective_width = min(width, max(1, slots))`,
+  `l_num_groups <= max(1, slots / effective_width)` (and `<= n_act` when active),
+  `l_group_size = max(1, min(slots / l_num_groups, 32))`, with an explicit
+  `l_group_size * l_num_groups <= slots` check before launching.
+- Clamp and invalid-value diagnostics go to stderr at most once per message site per
+  process; the default path prints nothing.
+
+On gfx1152 (`DevCtx::num_sms = 4`, default `bps = 2`, `slots = 8`, `width = 8`, `C = 1`)
+the launch geometry remains `grid(8,1,1)`, bit-identical to the old path. Previously failing
+clean loads with `EXL3_ROCM_MOE_BPS=1`, `EXL3_ROCM_MOE_PIPE=0`,
+`EXL3_ROCM_HALF_MOE_PIPE=0` or out-of-range `EXL3_ROCM_MOE_GROUP` values now load with
+clamp fallbacks; these are safe to use as diagnostic knobs on gfx1152 (their prefill/decode
+logits KLD has not been measured individually, so do not treat them as validated speed
+knobs).
+
+### `EXL3_ROCM_MOE_GROUP` (ROCm; default: `8`, clamped to `[1, 32]` when `EXL3_MOE_SAFE_GROUP=1`)
+
+Prefill fused-MoE expert group width, in blocks per expert; must be set before model load
+because it sizes the fused temporary buffers via `exl3_moe_max_concurrency()`. Values
+`>= 2` now set **only** the prefill group width; they no longer switch decode slot grouping
+(which historically made e.g. `EXL3_ROCM_MOE_GROUP=4` silently alter decode behavior).
+The legacy exact strings `"0"` and `"1"` are still honored as decode grouping off / on for
+backwards compatibility (`"1"` also sets prefill width 1). With the safe gate on, values
+above 32 clamp to 32 and widths larger than `slots` are reduced to `min(width, slots)` at
+launch; malformed or `< 1` values fall back to 8 with a one-time diagnostic. Use
+`EXL3_ROCM_MOE_DEC_GROUP` to control decode grouping explicitly.
+
+### `EXL3_ROCM_MOE_DEC_GROUP` (ROCm; default: unset / auto)
+
+Decode group-mode boolean for the RDNA multi-row MoE decode kernels:
+`-1` (unset) = auto (group at `bsz >= 4`, or `bsz >= 2` when `S / E >= 0.25`),
+`0` = off, `1` = force on. Parsed with `atoi`, so non-integer values mean `0`. Takes
+precedence over the legacy `EXL3_ROCM_MOE_GROUP="0"/"1"` decode mapping.
 
 ## Runtime LoRA
 

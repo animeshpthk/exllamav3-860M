@@ -11,6 +11,10 @@ namespace cg = cooperative_groups;
 #include "bits_k.cuh"
 #include "exl3_devctx.cuh"
 #include <set>
+#include <cerrno>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
 #if defined(USE_ROCM)
     #include "../rocm/quant/exl3_moe_pipe_instances_rdna.cuh"
     #include "../rocm/quant/exl3_moe_inner_rdna.cuh"      // moe_pipe::smem_launch_bytes
@@ -162,16 +166,56 @@ static bool moe_half_pipe_enabled()
     return !(e && e[0] == '0');
 }
 
+// EXL3_MOE_SAFE_GROUP: 1 (default) = clamp MoE group width / concurrency / launch grid to the co-resident
+// slots so group_barrier cannot deadlock and small devices never get zero-size buffers; 0 = old (unclamped)
+// behavior for A/B of this safety fix. Read on every call (like moe_pipe_enabled)
+static bool moe_safe_group_enabled()
+{
+    const char* e = getenv("EXL3_MOE_SAFE_GROUP");
+    return !(e && e[0] == '0');
+}
+
+// Clamp diagnostics fire at most once per message site (MoE launches repeat per layer/token)
+template<typename... A>
+static void moe_safe_warn(bool& once, const char* fmt, A... a)
+{
+    if (!once) { once = true; fprintf(stderr, "exl3_moe: "); fprintf(stderr, fmt, a...); }
+}
+
 // Expert group width (blocks per expert): MOE_SMS_PER_EXPERT, or EXL3_ROCM_MOE_GROUP. Sets the buffer
-// count through exl3_moe_max_concurrency, so it must be in the environment before the model loads
+// count through exl3_moe_max_concurrency, so it must be in the environment before the model loads.
+// With EXL3_MOE_SAFE_GROUP=1 (default), clamp to [1, MOE_MAX_SMS_PER_EXPERT] and reject malformed values.
+// EXL3_ROCM_MOE_GROUP only sets the prefill group width; decode slot grouping is controlled separately by
+// EXL3_ROCM_MOE_DEC_GROUP (see rocm/quant/exl3_gemv_multirow_rdna.cu)
 static int moe_group_width()
 {
     static int v = -1;
     if (v < 0)
     {
         const char* e = getenv("EXL3_ROCM_MOE_GROUP");
-        v = e ? atoi(e) : MOE_SMS_PER_EXPERT;
-        if (v < 1) v = MOE_SMS_PER_EXPERT;
+        if (!e || !*e) v = MOE_SMS_PER_EXPERT;
+        else
+        {
+            char* end = nullptr;
+            errno = 0;
+            long parsed = std::strtol(e, &end, 10);
+            if (errno == ERANGE || end == e || *end != '\0' || parsed < 1)
+            {
+                v = MOE_SMS_PER_EXPERT;
+                if (moe_safe_group_enabled())
+                {
+                    static bool warned = false;
+                    moe_safe_warn(warned, "invalid EXL3_ROCM_MOE_GROUP=%s, using %d\n", e, v);
+                }
+            }
+            else if (moe_safe_group_enabled() && parsed > MOE_MAX_SMS_PER_EXPERT)
+            {
+                v = MOE_MAX_SMS_PER_EXPERT;
+                static bool warned = false;
+                moe_safe_warn(warned, "EXL3_ROCM_MOE_GROUP=%s clamped to %d (MOE_MAX_SMS_PER_EXPERT)\n", e, v);
+            }
+            else v = parsed > INT_MAX ? INT_MAX : (int) parsed;
+        }
     }
     return v;
 }
@@ -227,7 +271,19 @@ int exl3_moe_max_concurrency(int device)
     // instance K = 2, N = 256, mul1; every pipe instance has the same register budget and LDS request). The
     // launch re-checks the instance it runs
     int bps = moe_pipe_enabled() ? moe_blocks_per_sm(exl3_moe_kernel_instances_pipe[4 * 2 + 2 * 1 + 1], device, moe_pipe_smem(256)) : 1;
-    return MIN(num_sms * bps / moe_group_width(), MOE_MAX_GROUPS);
+    int c = MIN(num_sms * bps / moe_group_width(), MOE_MAX_GROUPS);
+    if (moe_safe_group_enabled())
+    {
+        int c_safe = MAX(1, c);
+        if (c_safe != c)
+        {
+            static bool warned = false;
+            moe_safe_warn(warned, "max_concurrency clamped from %d to %d (num_sms=%d, bps=%d, group_width=%d)\n",
+                          c, c_safe, num_sms, bps, moe_group_width());
+        }
+        return c_safe;
+    }
+    return c;
 }
 
 #else
@@ -235,7 +291,7 @@ int exl3_moe_max_concurrency(int device)
 int exl3_moe_max_concurrency(int device)
 {
     int num_sms = DevCtx::instance().get_num_sms(device);
-    return num_sms / MOE_SMS_PER_EXPERT;
+    return moe_safe_group_enabled() ? MAX(1, num_sms / MOE_SMS_PER_EXPERT) : num_sms / MOE_SMS_PER_EXPERT;
 }
 
 // 32-row tile instances, [K], N = 128 shape, mul1 codebook only
@@ -643,15 +699,35 @@ void exl3_moe
             else bps = it->second;
         }
         const int slots = num_sms * bps;
-        int l_num_groups = MIN((int) concurrency, MOE_MAX_GROUPS);
-        l_num_groups = MIN(l_num_groups, slots / moe_group_width());
-        TORCH_CHECK(l_num_groups >= 1, "exl3_moe: no co-resident expert group fits the device");
-        int l_group_size = moe_group_width();
-        if (n_act > 0)
+        const int width = moe_group_width();
+        int l_num_groups, l_group_size;
+        if (moe_safe_group_enabled())
         {
-            l_num_groups = MIN(l_num_groups, n_act);
-            l_group_size = MIN(slots / l_num_groups, MOE_MAX_SMS_PER_EXPERT);
+            int effective_width = MIN(width, MAX(1, slots));
+            if (effective_width != width)
+            {
+                static bool warned = false;
+                moe_safe_warn(warned, "group width %d clamped to %d (slots=%d)\n", width, effective_width, slots);
+            }
+            l_num_groups = MIN(MIN((int) concurrency, MOE_MAX_GROUPS), MAX(1, slots / effective_width));
+            if (n_act > 0) l_num_groups = MIN(l_num_groups, n_act);
+            TORCH_CHECK(l_num_groups >= 1, "exl3_moe: no co-resident expert group fits the device");
+            l_group_size = MAX(1, MIN(slots / l_num_groups, MOE_MAX_SMS_PER_EXPERT));
         }
+        else
+        {
+            l_num_groups = MIN((int) concurrency, MOE_MAX_GROUPS);
+            l_num_groups = MIN(l_num_groups, slots / width);
+            TORCH_CHECK(l_num_groups >= 1, "exl3_moe: no co-resident expert group fits the device");
+            l_group_size = width;
+            if (n_act > 0)
+            {
+                l_num_groups = MIN(l_num_groups, n_act);
+                l_group_size = MIN(slots / l_num_groups, MOE_MAX_SMS_PER_EXPERT);
+            }
+        }
+        // Spinning group_barrier requires the whole grid to be co-resident
+        TORCH_CHECK(l_group_size * l_num_groups <= slots, "exl3_moe: group grid exceeds co-resident slots");
         dim3 grid_dim(l_group_size, 1, l_num_groups);
 
         if (moe_kernel_attr_set[device].find((void*) k_fn) == moe_kernel_attr_set[device].end())

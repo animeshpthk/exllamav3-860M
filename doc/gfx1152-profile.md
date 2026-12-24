@@ -348,3 +348,62 @@ Reports: `/tmp/opencode/scout-fix2-moe-down.md`,
 `/tmp/opencode/impl-fix2a-moe-down-fence.md`,
 `/tmp/opencode/verify-fix2a-moe-down-fence.md`,
 `/tmp/opencode/impl-revert-fix2a.md`.
+
+## Stability Fix S1: safe MoE group width / co-residency clamp (2026-12-24)
+
+Audit `/tmp/opencode/scout-stability-memory-audit.md` (§2.1, §5 Fix S1, §8 Q2);
+implementer `/tmp/opencode/impl-s1-moe-group-width.md`, verifier
+`/tmp/opencode/verify-s1-moe-group-width.md` (**ACCEPT**). Files:
+`exllamav3/exllamav3_ext/quant/exl3_moe.cu`,
+`exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu`.
+
+**Cause:** gfx1152 reports `DevCtx::num_sms = 4` while `MOE_SMS_PER_EXPERT = 8`.
+`exl3_moe_max_concurrency() = MIN(num_sms * bps / moe_group_width(), 64)` returned `0`
+with `EXL3_ROCM_MOE_BPS=1` or `EXL3_ROCM_MOE_PIPE=0` (zero-byte `FusedBuffers`, clean
+`RuntimeError: exl3_moe: temp buffers hold no expert group`); with
+`EXL3_ROCM_HALF_MOE_PIPE=0`, `max_conc = 1` but `slots = 4 < width = 8`
+(`no co-resident expert group fits the device`). `EXL3_ROCM_MOE_GROUP` had no upper
+bound (`=9999` → `C = 0`) and also overloaded the decode grouping boolean at
+`exl3_gemv_multirow_rdna.cu:1646`. Because `group_barrier` spins until all blocks in a
+group arrive, a naive width reduction to `1` without bounding the grid by `slots` would
+deadlock the GPU.
+
+**Mechanism (default-on `EXL3_MOE_SAFE_GROUP=1`; `=0` restores old behavior):**
+checked `strtol` + `[1, MOE_MAX_SMS_PER_EXPERT=32]` clamp on `moe_group_width()`;
+`MAX(1, ...)` concurrency floor on ROCm and CUDA; ROCm `launch_rocm()` computes
+`effective_width = MIN(width, MAX(1, slots))`,
+`l_num_groups <= MIN(concurrency, MOE_MAX_GROUPS, MAX(1, slots / effective_width))`
+(also `<= n_act`), `l_group_size = MAX(1, MIN(slots / l_num_groups, 32))`, plus
+`TORCH_CHECK(l_group_size * l_num_groups <= slots)` deadlock invariant in both branches.
+Diagnostics are once-per-process per message site (silent on default path). Decode grouping
+moved to new `EXL3_ROCM_MOE_DEC_GROUP` (`-1` auto / `0` off / `1` on); legacy exact
+`EXL3_ROCM_MOE_GROUP="0"/"1"` decode mapping retained, width `>= 2` now affects prefill
+only. See `doc/env_vars.md`.
+
+**Build / hashes:** steambox incremental build `build/build_s1.log`, `BUILD_EXIT = 0`,
+14 pre-existing cosmetic warnings (12 `nodiscard hipError_t`, 2 `_POSIX_C_SOURCE` /
+`_XOPEN_SOURCE` redefinition; clean-build count was 24 in the audit — S2 warning cleanup
+is still deferred). Baseline `.so` `c3e54cc2…` (`/tmp/opencode/s1_baseline.so`) → new
+installed `.so` `e47f0a72cd53d1400038e7e1e4cb72f531b37bdb1ed5c25161b61c40a7fe32e0`
+(`/tmp/opencode/exllamav3_ext.s1.so`).
+
+**Correctness / stability:** default `grid(8,1,1)` unchanged; 2 interleaved digest pairs
+byte-identical (`0f74b523…`); cache-less 192-pos prefill and teacher-forced 24-step decode
+logits KLD mean/median/max `0`, max abs diff `0`, top-1 `100%`. Previously failing
+`MOE_BPS=1`, `MOE_PIPE=0`, `HALF_MOE_PIPE=0`, `GROUP=9999/0/4/1`, `DEC_GROUP=0/1` all
+return `rc=0`, `LOADED`/`PREFILL_OK`, 32-token prefill and 24-token digest `0f74b523…`
+with clamp fallbacks; negative controls `EXL3_MOE_SAFE_GROUP=0` + those knobs reproduce
+the exact old errors. Batched decode parity identical (`DEC_PROBE 97f9bc04…`).
+
+**Default-path A/B (regression sanity only, no speed claim):** 3 order-reversed
+`bench_uboost_steady.py 2048 128` pairs, same-code `.so` swap, sclk ~2886–2912 MHz,
+mclk 1000 MHz: ΔTG +0.65% raw / +0.70% clock-normalized, ΔPP −0.08% — neutral within
+the ±5% clock/thermal noise band (sclk ramps 720→3000 MHz).
+
+**Caveats / follow-ups:** CUDA `#else` branch and per-knob logits KLD for newly
+unblocked diagnostic geometries unmeasured; legacy `EXL3_ROCM_MOE_GROUP=1` now also sets
+prefill width 1 (`max_conc=8`, `grid(1,1,8)`) with unmeasured prefill throughput. Audit
+follow-ups **S2** (warning cleanup), **S3a** (`EXL3_EXPANDABLE_SEGMENTS=1` arch-gated
+adoption; already measured −0.69–0.84 GiB fragmentation and 230,400 FP16 load fix, PP/TG
+A/B pending), **S3b** (graceful OOM messages / final-failure cleanup) remain. Speed work
+from `/tmp/opencode/roofline_fix_plan.md` is deferred.

@@ -1643,12 +1643,17 @@ __device__ __forceinline__ void exl3_moe_had_in_128_f4
     ((half4*) output_ptr)[lane] = out;
 }
 
-// -1 = auto (group at bsz >= 4, or bsz >= 2 when S / E >= 0.25), 0 = off, 1 = force on
+// -1 = auto (group at bsz >= 4, or bsz >= 2 when S / E >= 0.25), 0 = off, 1 = force on for decode slot
+// grouping. EXL3_ROCM_MOE_DEC_GROUP owns this boolean; EXL3_ROCM_MOE_GROUP is the prefill expert group width
+// (blocks per expert) and no longer flips decode grouping for width values >= 2. Legacy EXL3_ROCM_MOE_GROUP
+// values "0" / "1" are still accepted for backwards compatibility.
 static int exl3_rocm_moe_group_mode()
 {
-    const char* env = std::getenv("EXL3_ROCM_MOE_GROUP");
-    if (!env) return -1;
-    return atoi(env) != 0 ? 1 : 0;
+    const char* env = std::getenv("EXL3_ROCM_MOE_DEC_GROUP");
+    if (env) return atoi(env) != 0 ? 1 : 0;
+    env = std::getenv("EXL3_ROCM_MOE_GROUP");
+    if (env && (env[0] == '0' || env[0] == '1') && env[1] == '\0') return env[0] == '1' ? 1 : 0;
+    return -1;
 }
 
 // One-block (256-thread, 2-warp ballot) GPU planner fused into exl3_moe_dec_had_gu's extra block:
