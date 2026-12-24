@@ -383,7 +383,7 @@ only. See `doc/env_vars.md`.
 **Build / hashes:** steambox incremental build `build/build_s1.log`, `BUILD_EXIT = 0`,
 14 pre-existing cosmetic warnings (12 `nodiscard hipError_t`, 2 `_POSIX_C_SOURCE` /
 `_XOPEN_SOURCE` redefinition; clean-build count was 24 in the audit — S2 warning cleanup
-is still deferred). Baseline `.so` `c3e54cc2…` (`/tmp/opencode/s1_baseline.so`) → new
+below reduces the 24-warning plan-site set to 0). Baseline `.so` `c3e54cc2…` (`/tmp/opencode/s1_baseline.so`) → new
 installed `.so` `e47f0a72cd53d1400038e7e1e4cb72f531b37bdb1ed5c25161b61c40a7fe32e0`
 (`/tmp/opencode/exllamav3_ext.s1.so`).
 
@@ -403,7 +403,65 @@ the ±5% clock/thermal noise band (sclk ramps 720→3000 MHz).
 **Caveats / follow-ups:** CUDA `#else` branch and per-knob logits KLD for newly
 unblocked diagnostic geometries unmeasured; legacy `EXL3_ROCM_MOE_GROUP=1` now also sets
 prefill width 1 (`max_conc=8`, `grid(1,1,8)`) with unmeasured prefill throughput. Audit
-follow-ups **S2** (warning cleanup), **S3a** (`EXL3_EXPANDABLE_SEGMENTS=1` arch-gated
-adoption; already measured −0.69–0.84 GiB fragmentation and 230,400 FP16 load fix, PP/TG
-A/B pending), **S3b** (graceful OOM messages / final-failure cleanup) remain. Speed work
-from `/tmp/opencode/roofline_fix_plan.md` is deferred.
+follow-ups **S3a** (`EXL3_EXPANDABLE_SEGMENTS=1` arch-gated adoption; already measured
+−0.69–0.84 GiB fragmentation and 230,400 FP16 load fix, PP/TG A/B pending), **S3b**
+(graceful OOM messages / final-failure cleanup) remain. Speed work from
+`/tmp/opencode/roofline_fix_plan.md` is deferred.
+
+## Stability Fix S2: compiler warning cleanup (2026-12-24)
+
+Audit `/tmp/opencode/scout-stability-memory-audit.md` (§3, §5 Fix S2); implementer
+`/tmp/opencode/impl-s2-warnings.md`, verifier `/tmp/opencode/verify-s2-warnings.md`
+(**ACCEPT**). Diff: 5 files, 9+/5−, diagnostic-only (no arithmetic, kernel, launch,
+env-knob or error-handling logic change; host `.text` size identical at 7,998,579 B).
+
+**Mechanism / flag scope:**
+- `(void)` casts on 4 deliberate HIP error-consumption / OOM-cleanup calls:
+  `cudaGetLastError()` in `gpu_assert()` (`exllamav3_ext/util.cuh:105`, sticky-error
+  consumption before `TORCH_CHECK`, matching the existing cast in `exl3_gemv_rdna.cu:555`)
+  and `cudaFree(p)` after failed `cudaMemset` in `exl3_gemv_graph_param_block()`
+  (`rocm/quant/exl3_gemv_rdna.cu:562`), `exl3_gemv_mr_param_block_slot()`
+  (`exl3_gemv_multirow_rdna.cu:170`), `exl3_mgemv_param_block()`
+  (`exl3_mgemv_rdna.cu:164`).
+- `-Wno-macro-redefined` added to `hip_cflags()` in `exllamav3/util/cuda_flags.py:113`,
+  reaching `cuda_cflags(..., hip=True)` → ROCm `extra_cuda_cflags` (hipcc TUs only);
+  GCC `.cpp` `extra_cflags` and the nvcc/CUDA path untouched, no blanket `-w`, no
+  generated `*_hip.cuh`/`.hip` files edited. Pass `-Wmacro-redefined` to restore those
+  diagnostics (and remove the four `(void)` casts to restore the `nodiscard` warnings).
+  No new env vars; generated code and runtime knobs unchanged.
+
+**Warning counts:** plan-site incremental 3-TU build `build/build_revert_fix2a.log` →
+`build/build_s2.log`: **24 → 0** (6 `util_hip.cuh:106 hipGetLastError()` +
+  2 each `exl3_{mgemv,gemv,gemv_multirow}_rdna.hip hipFree(p)` = 12 `nodiscard
+  hipError_t`; 6 + 6 `pyconfig.h:1877/_POSIX_C_SOURCE` and `:1898/_XOPEN_SOURCE`
+  `-Wmacro-redefined`; each TU emits 4 warnings twice for gfx1152 + host).
+  `build/build_s2.log` has 3/3 hipcc lines with `-Wno-macro-redefined`, no `error:`,
+  zero `warning:`. The 159-TU dependent recompile triggered by `util.cuh`
+  (`/tmp/opencode/s2_full_recompile_after.log`) has **125 residual warnings, all
+  pre-existing/upstream/external**: 76 `hipError_t` nodiscard in other `.cu` files,
+  42 from external `/opt/rocm/include/hipblaslt/hipblaslt_e5m3.h` (24 strict-aliasing
+  + 18 unused-but-set), 6 GCC-compiled `libtorch/*_hip.cpp` `pyconfig.h` macro
+  collisions (outside `hip_cflags`), 1 `-Wunused-result`; **0 at S2 sites, 0
+  `-Wmacro-redefined`**. Pre-edit full clean build (`/tmp/opencode/s2_pre_warnings.log`,
+  192 `.o`) had 802 warnings; not rerun post-edit (159-TU dependent recompile covers
+  all `util.cuh` dependents). `BUILD_EXIT=0` (echo outside `tee` pipeline; corroborated
+  by 3/3 compile lines and final linked `.so`).
+
+**Build / hashes:** steambox `setup.py build_ext --inplace` (`ROCM_HOME=/opt/rocm`,
+`MAX_JOBS=8`, `PYTORCH_ROCM_ARCH=gfx1152`). Baseline S1 `.so`
+`e47f0a72cd53d1400038e7e1e4cb72f531b37bdb1ed5c25161b61c40a7fe32e0`
+(`/tmp/opencode/s2_baseline.so`) → new installed `.so`
+`6e4599657754d13903453ba0e13fbeeecb998ef57e77a86cb36c086db18703f5`
+(`/tmp/opencode/exllamav3_ext.s2.so`, `/tmp/opencode/s2_new.so`). `.so` sha changes
+from build metadata despite identical host `.text`.
+
+**Correctness (no perf benchmark — warning-only, no speed change expected or claimed):**
+2+2 interleaved greedy 24-token digest runs byte-identical, sha
+`0f74b52300a6151f112ee90b71483895153071e889b04222a93fdf2d98af01fa`; cache-less
+192-pos prefill logits (192, 248077) and teacher-forced 24-step decode logits
+(24, 248077) both KLD(A‖B)/KLD(B‖A)/sym mean=median=max **0**, max abs diff **0**,
+top-1 / confident top-1 **100%** (186/186 prefill, 23/23 decode). Import-isolated
+`env -u PYTHONPATH` + `.so` sha assertions on every arm swap; installed `.so`
+restored to `6e459965…` after verifier gates. Residual upstream/full-clean warning
+noise remains a known limitation; **S3a** (expandable-segments validation/adoption)
+and **S3b** (graceful OOM messages + final-failure cleanup) are next.

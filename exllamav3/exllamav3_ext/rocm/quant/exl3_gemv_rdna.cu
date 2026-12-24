@@ -559,7 +559,7 @@ static Exl3GemvGraphParams* exl3_gemv_graph_param_block(int device, bool allow_a
         if (cudaMemset(p, 0, sizeof(Exl3GemvGraphParams)) != cudaSuccess)
         {
             (void) cudaGetLastError();
-            cudaFree(p);
+            (void) cudaFree(p);
             return nullptr;
         }
         blocks[device] = (Exl3GemvGraphParams*) p;

@@ -1,6 +1,6 @@
 # HANDOFF — exllamav3 gfx1152 tuning fork
 
-Updated: 2026-12-24 (S1 safe MoE group-width/concurrency clamp ACCEPTED and committed; next: S2 warning cleanup, then S3a/S3b, then public-repo release prep).
+Updated: 2026-12-24 (S1 safe MoE group-width/concurrency clamp and S2 compiler warning cleanup both ACCEPTED and committed; next: S3a/S3b, then public-repo release prep).
 
 ## Compaction block (read this first after a fresh context)
 
@@ -17,12 +17,14 @@ deliverables and workflow rules live in `AGENTS.md`,
 them instead of duplicating work in the orchestrator context.
 
 Repo: `/var/home/fine/AI-slop/exllamav3/exllamav3`, branch `gfx1152-tuning`,
-HEAD = this S1 commit (safe MoE group-width/concurrency clamp; prior HEAD
-`f73c8eb1` docs-only, before that `4cb1283b`); tree clean. Fix 2a
-(`EXL3_MOE_DEC_REL_FENCE`) was rejected and fully reverted. Installed `.so`
-sha256 `e47f0a72cd53d1400038e7e1e4cb72f531b37bdb1ed5c25161b61c40a7fe32e0`
-(S1 build, `/tmp/opencode/exllamav3_ext.s1.so`); pre-S1 / Fix 1 baseline `.so`
-`c3e54cc226a5cc11fd7fc46e99655a60bd8370b38f57aa8343719b2ac61a7297`
+HEAD = this S2 commit (compiler warning cleanup; prior HEAD `5e0d66f4` S1 safe
+MoE group-width/concurrency clamp, before that `f73c8eb1` docs-only); tree clean.
+Fix 2a (`EXL3_MOE_DEC_REL_FENCE`) was rejected and fully reverted. Installed `.so`
+sha256 `6e4599657754d13903453ba0e13fbeeecb998ef57e77a86cb36c086db18703f5`
+(S2 build, `/tmp/opencode/exllamav3_ext.s2.so` / `s2_new.so`); S1 baseline `.so`
+`e47f0a72cd53d1400038e7e1e4cb72f531b37bdb1ed5c25161b61c40a7fe32e0`
+(`/tmp/opencode/s2_baseline.so`, `/tmp/opencode/exllamav3_ext.s1.so`); pre-S1 /
+Fix 1 baseline `.so` `c3e54cc226a5cc11fd7fc46e99655a60bd8370b38f57aa8343719b2ac61a7297`
 (`/tmp/opencode/s1_baseline.so`).
 Model: `/var/home/fine/AI-slop/exllamav3/models/Qwen4-35B-A3B-EXL3-KFC-3.50bpw`.
 Hardware: AMD Radeon 860M, gfx1152, 8 CU / 4 WGP, 22.35 GiB GTT, ROCm 10.2
@@ -30,17 +32,20 @@ Hardware: AMD Radeon 860M, gfx1152, 8 CU / 4 WGP, 22.35 GiB GTT, ROCm 10.2
 Active jobs: none. No GPU jobs running; one GPU owner at a time, TabbyAPI idle.
 **User pivot (2026-12-24):** speed tuning paused; focus on **stability,
 warnings, bugs, memory efficiency, and graceful behavior under extreme OOM**.
-Audit `/tmp/opencode/scout-stability-memory-audit.md` and **S1** are complete.
-Next: **S2 warning cleanup** (24 → 0 incremental warnings), then **S3a**
+Audit `/tmp/opencode/scout-stability-memory-audit.md`, **S1** (MoE clamp) and
+**S2** (warning cleanup, 24 → 0 incremental warnings) are complete. Next: **S3a**
 (`EXL3_EXPANDABLE_SEGMENTS` arch-gated adoption + PP/TG A/B) and **S3b** (graceful
 OOM messages / final-failure cleanup), then **public-repo release prep requested
-by user** (prepare fork, README/license/.gitignore/secret scan, push as public
+by user** (prepare fork, README/license/.gitignore/secret scan, publish public
 GitHub repo `exllamav3-860M` — no push until release phase).
 Speed plan `/tmp/opencode/roofline_fix_plan.md` (Fix 3+) and deferred speed items
 from the stability audit are **deferred**, not active.
 
 Recent commits:
-- HEAD (S1): safe MoE group-width/concurrency clamp (`EXL3_MOE_SAFE_GROUP`,
+- HEAD (S2): warning-clean incremental build (`(void)` casts on 4 deliberate HIP
+  error-consumption/OOM-cleanup sites + `-Wno-macro-redefined` in `hip_cflags()`)
+  + docs; ACCEPT, plan-site 24 → 0 warnings, bit-exact, diagnostic-only.
+- `5e0d66f4` (S1): safe MoE group-width/concurrency clamp (`EXL3_MOE_SAFE_GROUP`,
   `EXL3_ROCM_MOE_DEC_GROUP`) + docs; ACCEPT, bit-exact, default-neutral.
 - `f73c8eb1` docs: record Fix 2a rejection/revert and stability/OOM focus pivot.
 - `4cb1283b` handoff: record roles config commit `7c205bcb` for compaction.
@@ -64,14 +69,18 @@ Recent commits:
 - `8ad2d7f1`/`3a30c045`/`5ec092df` mixed-K option A prototype (negative result,
   design note only; default off via `EXL3_MIXED_K`).
 
-Built main `.so` sha256 `e47f0a72…` (S1); pre-S1 / Fix 1 baseline
-`c3e54cc2…` saved at `/tmp/opencode/s1_baseline.so` and
+Built main `.so` sha256 `6e459965…` (S2); S1 baseline `e47f0a72…` saved at
+`/tmp/opencode/s2_baseline.so` and `/tmp/opencode/exllamav3_ext.s1.so`; pre-S1 /
+Fix 1 baseline `c3e54cc2…` saved at `/tmp/opencode/s1_baseline.so` and
 `/tmp/opencode/exllamav3_ext.uboost1.so`; original pre-Fix-1 baseline
 `/tmp/opencode/exllamav3_ext.pre_uboost.so` sha `1bd65132…` (see `.so` notes
 at end for same-code A/B swapping).
 
 Key reports/plans: `/tmp/opencode/scout-stability-memory-audit.md` (ranked
 S1/S2/S3a/S3b stability/memory/OOM plan; ACTIVE),
+`/tmp/opencode/impl-s2-warnings.md`,
+`/tmp/opencode/verify-s2-warnings.md` (ACCEPT),
+`/tmp/opencode/integrate-s2-warnings.md`,
 `/tmp/opencode/impl-s1-moe-group-width.md`,
 `/tmp/opencode/verify-s1-moe-group-width.md` (ACCEPT),
 `/tmp/opencode/integrate-s1-moe-group-width.md`,
@@ -184,6 +193,25 @@ near-ties. Report mean/median/max KLD and confident top-1.
   * Default-path A/B sanity (3 reversed `bench_uboost_steady.py 2048 128` pairs,
     sclk ~2886–2912, mclk 1000): ΔTG +0.65% raw / +0.70% clock-norm, ΔPP −0.08%
     → neutral within ±5% noise; no speed claim. CUDA branch and per-knob KLD unmeasured.
+- **S2 implemented, verified ACCEPT, committed** (details in
+  `doc/gfx1152-profile.md`): 5 files, 9+/5−, diagnostic-only — `(void)` casts on
+  `cudaGetLastError()` in `util.cuh:105` (`gpu_assert`) and `cudaFree(p)` OOM cleanup
+  in `exl3_{gemv_rdna.cu:562,gemv_multirow_rdna.cu:170,mgemv_rdna.cu:164}`, plus
+  `-Wno-macro-redefined` in `hip_cflags()` (`exllamav3/util/cuda_flags.py:113`,
+  hipcc TUs only; `-Wmacro-redefined` restores; GCC `.cpp` and nvcc paths untouched;
+  no new env vars). Plan-site incremental 3-TU build 24 → 0 warnings (12 `nodiscard
+  hipError_t` + 12 `pyconfig.h` `_POSIX_C_SOURCE`/`_XOPEN_SOURCE`); 159-TU dependent
+  recompile `/tmp/opencode/s2_full_recompile_after.log` 125 residual warnings all
+  pre-existing/upstream/external (76 other-TU nodiscard, 42 `hipblaslt_e5m3.h`,
+  6 GCC `.cpp` macro collisions, 1 `-Wunused-result`), 0 at S2 sites, 0
+  `-Wmacro-redefined`. Build `build/build_s2.log` zero warnings, `BUILD_EXIT=0`.
+  `.so` `e47f0a72…` → `6e459965…` (host `.text` identical, 7,998,579 B).
+  * Quality: 2+2 interleaved greedy digest byte-identical `0f74b523…`; cache-less
+    192-pos prefill + teacher-forced 24-step decode logits KLD mean/median/max `0`,
+    max abs diff `0`, top-1 100% (186/186, 23/23). No perf benchmark (warning-only;
+    none expected).
+  * Known limitation: full clean post-edit build not rerun (pre-edit was 802
+    warnings); residual upstream/full-clean noise out of S2 scope, no blanket `-w`.
 - Hy4.1 flash profiling report: `/tmp/opencode/hy_profile_report.md`.
   Decode trace (`/tmp/opencode/dec2-trace_kernel_trace.csv`): ~1034 launches/tok,
   92.8% GPU busy, 5.7 ms/tok host gap (7.2%), only 54 kernel names, top 10 =
@@ -244,19 +272,18 @@ near-ties. Report mean/median/max KLD and confident top-1.
   sanity `0f74b523…`. Active jobs: none. No GPU jobs running.
 - **Completed**: stability / warnings / memory / OOM audit
   (`/tmp/opencode/scout-stability-memory-audit.md`), followed by **S1** safe MoE
-  group-width/concurrency clamp (implemented, built, ACCEPT verified, committed
-  in HEAD (S1 commit)).
-- **Next step**: **S2 warning-clean incremental build** (zero behavior change:
-  `(void)` casts on 4 intentional `nodiscard` sites + `-Wno-macro-redefined` in
-  `exllamav3/util/cuda_flags.py`; 24 → 0 warnings, digest gate). Then **S3a**
-  validate/adopt `EXL3_EXPANDABLE_SEGMENTS=1` arch-gated on gfx1152 (measured
-  −0.69–0.84 GiB fragmentation; converts 230,400 FP16 load from OOM to success at
-  21.62/22.35 GiB; PP2048/TG128 A/B still required before flipping default) and
-  **S3b** graceful OOM messages + final-failure cleanup (`model_ls.py:603`,
-  `block_sparse_mlp.py:1825,1871`, `qsa_indexer.py:774`, `ple.py:574,604`).
+  group-width/concurrency clamp (`5e0d66f4`) and **S2** compiler warning cleanup
+  (HEAD, 24 → 0 plan-site warnings); both implemented, built, ACCEPT verified and
+  committed. Active jobs: none. No GPU jobs running.
+- **Next step**: **S3a** validate/adopt `EXL3_EXPANDABLE_SEGMENTS=1` arch-gated on
+  gfx1152 (measured −0.69–0.84 GiB fragmentation; converts 230,400 FP16 load from
+  OOM to success at 21.62/22.35 GiB; PP2048/TG128 A/B still required before
+  flipping default) and **S3b** graceful OOM messages + final-failure cleanup
+  (`model_ls.py:603`, `block_sparse_mlp.py:1825,1871`, `qsa_indexer.py:774`,
+  `ple.py:574,604`), per `/tmp/opencode/scout-stability-memory-audit.md` §5.
 - **Then (user request, release phase only)**: prepare fork for public GitHub
-  repo `exllamav3-860M` — README/license/.gitignore/secret scan, clean history
-  check; **no push or PR until that release phase is explicitly run**.
+  repo `exllamav3-860M` — README/license/.gitignore/secret + large-file scan, clean
+  history check; **no push or PR until that release phase is explicitly run**.
 - **Speed tuning paused**: `/tmp/opencode/roofline_fix_plan.md` (Fix 3 nontemporal
   loads, Fix 4 prefill wide tiles, Fix 6 async MoE tier planning, `lm_head`/U-single
   sweep) and audit-deferred speed items are **deferred** until further notice.
@@ -294,7 +321,9 @@ Dead ends already measured (do not repeat):
   `EXL3_SPARSE_KV_SYSMEM=1` on this UMA host (blocked by `EXL3_HOST_MEM_RESERVE_MB`),
   `EXL3_ROCM_MOE_GROUP=4` as group-width workaround (overloaded decode grouping,
   now split by S1), `EXL3_ROCM_MOE_BPS=999` (silently ignored, only `forced == 1`),
-  blanket `-w` or editing hipify-generated `.hip`/`*_hip.cuh` for warnings.
+  blanket `-w` or editing hipify-generated `.hip`/`*_hip.cuh` for warnings (S2
+  instead used scoped `-Wno-macro-redefined` in `hip_cflags()` plus four `(void)`
+  casts; `-Wmacro-redefined` restores diagnostics).
 - llama.cpp fork dead ends on gfx1152: side-stream small-weight L2 prefetch
   (−9.1% decode), PLE per-row madvise skipping (−3.4%), dense Q4_0 row-innermost
   grid, GDN prologue fusion, larger ubatch; FA kv_rows/sparse-KV-tile work not
@@ -317,11 +346,12 @@ Useful llama.cpp fork docs for ideas: `/var/home/fine/gitclones/llama-cpp-860M`
   (trace CSV rows are timestamp-sorted; grid fields are workitems).
 - GPU clock ramps 720→3000 MHz; single-pair deltas under ~8% are noise. TabbyAPI
   on :5000 must be idle; no builds/CPU-heavy work during a measurement; one GPU
-  owner at a time. Saved `.so` backups in `/tmp/opencode`: `s1_baseline.so` /
-  `exllamav3_ext.s1.so` (pre-S1 `c3e54cc2…` / installed S1 `e47f0a72…`),
-  `exllamav3_ext.pre_uboost.so`
-  (baseline before Fix 1, sha `1bd65132…`), `exllamav3_ext.uboost1.so` /
-  `fix2a_baseline.so` (Fix 1 / installed baseline, sha `c3e54cc2…`),
+  owner at a time. Saved `.so` backups in `/tmp/opencode`: `s2_baseline.so` /
+  `exllamav3_ext.s1.so` (S1 `e47f0a72…`), `exllamav3_ext.s2.so` / `s2_new.so`
+  (installed S2 `6e459965…`), `exllamav3_ext.pre_uboost.so`
+  (baseline before Fix 1, sha `1bd65132…`), `s1_baseline.so` /
+  `exllamav3_ext.uboost1.so` / `fix2a_baseline.so` (pre-S1 / Fix 1 baseline,
+  sha `c3e54cc2…`),
   `exllamav3_ext.fix2a.so` (rejected Fix 2a build, sha `2499f6da…`, do not
   install), `exllamav3_ext.tuned.so` (pre-option-B dense/WMMA),
   `exllamav3_ext.mixedk1.so`, `exllamav3_ext.mixedk2.so`. Fix-1 A/B swapped

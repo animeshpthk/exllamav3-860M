@@ -102,7 +102,7 @@ inline void gpu_assert(cudaError_t code, const char *file, int line)
 {
     if (code != cudaSuccess)
     {
-        cudaGetLastError();
+        (void) cudaGetLastError();
         TORCH_CHECK(false, "CUDA error: ", cudaGetErrorString(code), " (", file, ":", line, ")");
     }
 }

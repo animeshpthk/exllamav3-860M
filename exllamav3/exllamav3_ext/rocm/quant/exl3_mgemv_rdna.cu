@@ -161,7 +161,7 @@ static Exl3MgemvParams* exl3_mgemv_param_block(int device, bool allow_alloc)
         if (cudaMemset(p, 0, sizeof(Exl3MgemvParams)) != cudaSuccess)
         {
             (void) cudaGetLastError();
-            cudaFree(p);
+            (void) cudaFree(p);
             return nullptr;
         }
         blocks[device] = (Exl3MgemvParams*) p;
