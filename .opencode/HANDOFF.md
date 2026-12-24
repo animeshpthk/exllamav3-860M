@@ -46,14 +46,23 @@ near-ties. Report mean/median/max KLD and confident top-1.
   greedy 24-token digest identical; cache-less 192-pos prefill logits mean KLD
   0.00142/median 0.00018, top-1 100% confident; teacher-forced 24-step decode
   logits mean KLD 0.00326/median 0.00025, top-1 100%.
-- **INVALID benchmark run (do not cite)**: `/tmp/opencode/upstream_vs_fixes_bench.md`
-  used `sys.path.append` and the venv editable install `.pth` shadowed the
-  appended upstream path; both arms imported the main worktree package and
-  `exllamav3_ext.so` (verified with import probes). Upstream worktree
-  `/tmp/opencode/exllav3_upstream` is genuinely clean `fd83de62` (merge-base,
-  clean, detached) and its fresh build succeeded, but was never loaded.
-  A corrected rerun with `sys.path.insert(0, ...)` + import-path assertions is
-  pending; until it finishes, do not claim any upstream-vs-fixes delta.
+- Clean upstream (`fd83de62`, merge-base before our first commit) vs ours
+  (code `1293c14f`, docs HEAD `e23c2692`), corrected import-isolated benchmark;
+  report `/tmp/opencode/upstream_vs_fixes_bench_valid.md` (old
+  `/tmp/opencode/upstream_vs_fixes_bench.md` is INVALID and must not be cited):
+  * all 10 runs verified `IMPORT_CHECK` paths + distinct `.so` sha256
+    (`d5a0b55b…` upstream, `1bd65132…` ours), `env -u PYTHONPATH`,
+    `sys.path.insert(0, expected_root)`; upstream = `/tmp/opencode/exllav3_upstream`.
+  * d0: PP 344.7 → 483.8 T/s (+40.4%), TG128 11.60 → 16.60 T/s (+43.1%)
+    [means of U,O,O,U].
+  * d16384: PP 312.7 → 406.3 T/s (+29.9%), TG 11.90 → 19.15 T/s (+60.9%)
+    [means of U,O,O,U].
+  * d65536: PP 294.1 → 378.4 T/s (+28.7%), TG 11.90 → 18.70 T/s (+57.1%)
+    [one U,O pair; ~18–19 min warm prefix/run, peak GTT 19.99/22.35 GiB].
+  * paired tail-20s sclk ~2.90–2.96 GHz, no bias favoring ours; mclk ~1000 MHz.
+    All rc=0; upstream loads mixed-K via dense per-expert fallback. Upstream
+    reproduces documented pre-fix baseline (~345/11.7 T/s d0), validating the
+    arm. This restores the earlier WMMA-routing + option-B story end-to-end.
 - Hy4.1 flash profiling report: `/tmp/opencode/hy_profile_report.md`.
   Decode trace (`/tmp/opencode/dec2-trace_kernel_trace.csv`): ~1034 launches/tok,
   92.8% GPU busy, 5.7 ms/tok host gap (7.2%), only 54 kernel names, top 10 =
@@ -99,14 +108,15 @@ near-ties. Report mean/median/max KLD and confident top-1.
 - **Completed**: upstream-vs-fixes benchmark (`/tmp/opencode/upstream_vs_fixes_bench.md`,
   raw logs/results in `/tmp/opencode`; upstream worktree at
   `/tmp/opencode/exllav3_upstream`). Repo clean, `.so` untouched.
-- **Stopped**: the first fix-discovery `hy4-scout`
-  (`ses_d58a6343bffev2XQz4bxO0MQNK`) was interrupted because it had been
-  launched on the invalid benchmark report. Discard any partial
-  `/tmp/opencode/roofline_fix_plan.md`; relaunch a fresh fix scout only after
-  the corrected benchmark report exists.
-- **Pending**: corrected upstream-vs-fixes benchmark (new harness copy using
-  `sys.path.insert(0, upstream_root)` and asserting `exllamav3.__file__` /
-  `exllamav3_ext.__file__` match arm) to replace the invalid report.
+- **Completed**: corrected upstream-vs-fixes benchmark
+  (`/tmp/opencode/upstream_vs_fixes_bench_valid.md`, raw logs
+  `/tmp/opencode/bench_valid_*.log`, JSONL `bench_valid_results.jsonl`).
+- **Running**: fresh `hy4-scout` (Hy4.1 flash) fix-discovery subagent using
+  the valid benchmark + `/tmp/opencode/hy_profile_report.md` + source audit to
+  produce implementation-ready roofline fixes. Deliverable
+  `/tmp/opencode/roofline_fix_plan.md`.
+- The earlier fix scout (`ses_d58a6343bffev2XQz4bxO0MQNK`) was interrupted
+  because it had been launched on the invalid benchmark; discard partial output.
 - After it returns: orchestrator validates the report, picks the first concrete
   fix, implements/builds in distrobox, runs digest + KLD gates and interleaved
   A/B, commits with evidence, updates docs/HANDOFF.
