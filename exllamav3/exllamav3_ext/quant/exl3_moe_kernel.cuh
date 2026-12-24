@@ -72,6 +72,12 @@ void moe_gemm_tile
 
 #if defined(USE_ROCM)
 
+// Wide 64-row row tile for K = 5.0 (half-bit units, 10) in the mixed-K mul1
+// runtime switch (-DEXL3_MOE_WIDE_K5=0 restores the previous 16-row tile).
+#ifndef EXL3_MOE_WIDE_K5
+#define EXL3_MOE_WIDE_K5 1
+#endif
+
 // Pipelined mainloop (rocm/quant/exl3_moe_inner_rdna.cuh): one expert GEMM of size_m rows in row tiles of
 // 64 / 48 / 32 / 16 (the smallest that covers the rest, capped at 64), sharing each dequantized B
 // fragment across the row blocks. Mixed-K mul1 kernels (t_bits == 0, cb == 2) also handle half-integer
@@ -121,7 +127,13 @@ void moe_gemm_rows_pipe
                 case 6:  PIPE_DISPATCH_WIDE(3); break;
                 case 7:  PIPE_DISPATCH_WIDE(EXL3_HALF_BITS(3)); break;
                 case 8:  PIPE_DISPATCH_WIDE(4); break;
-                case 10: moe_pipe::moe_gemm_pipe<5, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
+                case 10:
+#if EXL3_MOE_WIDE_K5
+                    PIPE_DISPATCH_WIDE(5);
+#else
+                    moe_pipe::moe_gemm_pipe<5, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16));
+#endif
+                    break;
                 case 12: moe_pipe::moe_gemm_pipe<6, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
                 case 14: moe_pipe::moe_gemm_pipe<7, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;
                 case 16: moe_pipe::moe_gemm_pipe<8, cb, 1, MOE_TILESIZE_K, N_TILE>(PIPE_ARGS(16)); break;

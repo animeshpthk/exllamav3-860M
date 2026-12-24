@@ -557,3 +557,73 @@ GTT (especially with opt-in `EXL3_EXPANDABLE_SEGMENTS=1`) are not Python
 exceptions and cannot be caught. Real (non-mock) OOM in `qsa_indexer`,
 `ple`, `_load_single`, pinned attention and multi-device autosplit remain
 unmeasured.
+
+## Speed Fix 4 (ACCEPTED, marginal): wide K=5.0 MoE prefill tile (2026-12-25)
+
+Independent implementer and verifier reports (**ACCEPT, marginal ~1–2σ**; not
+included in this repo). One tracked file, `exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh`
+(+13/−1), compiled behind `EXL3_MOE_WIDE_K5` (default `1`;
+`-DEXL3_MOE_WIDE_K5=0` restores the exact old 16-row path). In
+`moe_gemm_rows_pipe`'s `t_bits == 0, cb == 2` runtime switch, `case 10` (K = 5.0)
+now calls `PIPE_DISPATCH_WIDE(5)` = 64-row `moe_gemm_pipe<5, cb, 4, 32, N_TILE>`
+when `size_m > 24`, else 16-row. Required specializations already exist in the
+uniform-K `k5_cb2` / `h2_cb2` instances → **zero new template instantiations or
+TUs**. No host changes, no 32/48-row ladder, `cb == 1` `case 10` left 16-row
+(unused by this model's mul1 down_proj). Off path checked by hipcc `-E`
+preprocessor expansion only (`=0` matches old call exactly), **no second full
+build**.
+
+**Routing / B-tile evidence (read-only PP2048 probe, 64 `exl3_moe` launches):**
+K = 5.0 occurs only on `down_proj`: 1841/30720 = 5.99% of expert matrices,
+8.95% of expert trellis bytes (1206.5/5163.3 MB of down), 581 active down
+matrices and **97,950/655,360 = 14.94% of down rows** across the 40 main layers,
+**14.56% of row×K weighted B-tile work**. Wide K=5.0 dispatch removes **10.15%**
+of that B-tile work. Adding a 32/48-row ladder gives **+0.00% extra** (96.4% of
+rows belong to experts with >64 rows), so it was skipped; the 48-row tile also
+risks out-of-loop spills in the K=0 runtime-switch kernel.
+
+**Build / `.so`:** ROCm container `setup.py build_ext --inplace`, log
+`build/build_fix4.log`, `BUILD_EXIT=0`, **0 warnings / 0 errors**, **23/23
+`exl3_moe_inst_*.o` TUs rebuilt** after deleting stale objects (header-depfix
+`1293c14f`). Baseline `.so` `6e4599657754d13903453ba0e13fbeeecb998ef57e77a86cb36c086db18703f5`
+→ new `c3e00357052e5bbd2d0c43c10ec3d59d6658f61c1a7c379633c8e867c465c856`.
+
+**Correctness (bit-exact; 3+2 interleaved impl, 2+2 verifier, sha-asserted arms):**
+greedy 24-token digest `0f74b52300a6151f112ee90b71483895153071e889b04222a93fdf2d98af01fa`
+byte-identical on all 10 runs; cache-less 192-pos prefill logits and
+teacher-forced 24-step decode logits KLD(A‖B)/KLD(B‖A)/sym mean=median=max
+**0**, max abs diff **0**, top-1 / confident top-1 **100%** (192/192 & 186/186
+prefill; 24/24 & 23/23 decode). Same k-order B decode and per-row `reduce()`
+accumulation → arithmetic order unchanged.
+
+**Resource attrs (4 order-reversed rocprofv3 traces, 118 common dispatches):**
+`exl3_moe_kernel<0,256,2,16,false,true,false>` VGPR **128 → 128**, SGPR 128,
+grid 4096/512 = **8 blocks (2/WGP)** unchanged, `Scratch_Size` **352 → 336**
+(decreased; nonzero in both arms, pre-existing contrary to plan's `0` expectation;
+trace reports `LDS_Block_Size=0` on this ROCm build). Decode kernel attrs
+identical; control kernel families within ≤2.5% normalized.
+
+**A/B (PP2048/TG128 d0, `env -u PYTHONPATH`, mclk 1000, sclk ramps 720→3000 MHz;
+±5% single-pair caveat):**
+- Cold `profile_igpu`, 6 order-reversed pairs: PP mean **+0.48%** / median
+  +3.13% (4/6 positive), TG −0.61% — noise.
+- Warm steady `bench_uboost_steady.py`, 6 pairs: PP mean **+5.15%** raw /
+  +6.12% clock-norm, median +2.33% (3/6), but driven by two 4.62/5.10 s
+  baseline outliers; excluding them 0.0% gain, TG −1.15%.
+- **Decisive** 8-pair prefill-clock-sampled warm harness: PP **+2.13% raw /
+  +1.58% clock-normalized** mean, +2.40% / +1.33% median, 6/8 positive
+  (5/8 raw); arm mean 4.3628 → 4.2743 s; mean `sclk_pp` 2743.7 vs 2757.8 MHz
+  (+0.5%, does not explain gain); TG **+0.42%** neutral.
+- Trace paired by `Dispatch_Id`: no ≥3–5% normalized `exl3_moe_kernel` drop
+  (order-reversed mean +1.86% slower, robust per-dispatch median ~+0.7% slower)
+  because sporadic 100–400 ms GPU stalls hit both arms on identical dispatch IDs;
+  a ~1% kernel-level effect is below this trace's outlier noise floor.
+
+**Caveats / follow-ups:** small real win (~1–2σ, could shrink under other
+prompts/routing); trace mechanism not directly resolved; d16K PP spot not run;
+`-DEXL3_MOE_WIDE_K5=0` full build not performed; `cb==1` `case 10` still 16-row.
+Do **not** retry the 32/48-row ladder on this model (0% modeled gain) or
+**Fix 3** (`__ldcs`/`slc dlc` evict-first loads: neutral on b128 stream,
++13–15% slower on `exl3_ld_g` saddr gather; see the local Fix 3 scout report).
+Next ranked levers: Fix 6 async/device-side MoE tier planning preserving wide
+tiles, or `lm_head` U-single bits 7–8 sweep (see the local roofline fix plan).

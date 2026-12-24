@@ -1508,3 +1508,23 @@ On ROCm gfx1201 the alternating half-integer quantizer uses a separate kernel by
 Setting this variable to either `0` or `1` selects the generic half-integer kernel. On CUDA
 (sm_80+), the shared-memory half-integer specialization is enabled by default and `0` selects
 the generic kernel.
+
+## Compile-time switches
+
+These are C++ preprocessor macros, not runtime environment variables: pass
+`-DEXL3_<NAME>=<0|1>` at build time (e.g. via `CXXFLAGS`). Rebuild the extension
+after changing them.
+
+### `EXL3_MOE_WIDE_K5` (default: `1`; ROCm fused MoE prefill)
+
+In the pipelined fused MoE kernel's mixed-K runtime switch
+(`moe_gemm_rows_pipe`, `t_bits == 0, cb == 2` in
+`exllamav3/exllamav3_ext/quant/exl3_moe_kernel.cuh`), `case 10` (K = 5.0) uses
+`PIPE_DISPATCH_WIDE(5)`: a 64-row tile when an expert batch has more than 24 rows,
+and the 16-row tile otherwise. K = 5.0 appears only on `down_proj` in EXL3-KFC
+3.50 bpw models, where it carries a disproportionate share of routed rows; the
+wide tile amortizes trellis B decodes across four row blocks without changing
+arithmetic order or adding template instantiations. Set
+`-DEXL3_MOE_WIDE_K5=0` to restore the exact previous 16-row-only call. The
+off path was verified by preprocessor expansion only (no second full build);
+see `doc/gfx1152-profile.md` (Fix 4) for measurements and caveats.
