@@ -39,11 +39,11 @@ dispatches, 14.58 s kernel time over a 28.26 s span:
 
 ## Observations
 
-1. **hipBLAS GEMMs are ~27 % of inference kernel time**, mostly the
-   `MT64x32x8` HSS kernel. `rocm/wmma_gemm.cu` has no gfx1152 table (only
-   gfx1151 and gfx1100/1101), so these calls stay on hipBLAS; the
-   `EXL3_WMMA_DEV_ARCH` compile-time mapping is also 0 for `__gfx1152__`,
-   so the WMMA kernels are stubs in this build.
+1. **hipBLAS GEMMs were ~27 % of inference kernel time** in this early trace,
+   mostly the `MT64x32x8` HSS kernel. **Superseded:** `rocm/wmma_gemm.cuh:37-38`
+   now maps `__gfx1152__` and a tuned gfx1152 table routes most `hgemm` calls to
+   the WMMA kernels (1039/1157 in the routing A/B below), leaving only n = 1
+   fp32-output GEMV shapes on hipBLAS.
 2. **Dense per-expert MoE artifacts**: ~8.5 % in torch-native
    gather/index_copy/add/elementwise kernels. The model's experts have six
    different bitrates (2.0-5.0), so `uniform_k` is false and the fused MoE
@@ -628,6 +628,52 @@ Do **not** retry the 32/48-row ladder on this model (0% modeled gain) or
 Next ranked levers: Fix 6 async/device-side MoE tier planning preserving wide
 tiles, or `lm_head` U-single bits 7–8 sweep (see the local roofline fix plan).
 
+## Speed Fix 1b (REJECTED, reverted): full `EXL3_GEMV_U_BOOST2` U boost (2026-12-28)
+
+Compile-time gate `EXL3_GEMV_U_BOOST2` (+22/−3 in
+`rocm/quant/exl3_gemv_tiles_rdna.cuh`, default `0` = HEAD) raised the U table
+further: half T2 2→3, split-K T≥2 bits≤3/≥4 3/2→4/3, T=1 4/3/2→5/4/3.
+Correctness was bit-exact (greedy digest `0f74b523…`, 192-pos prefill and
+24-step teacher-forced decode KLD 0, top-1 100%), VGPR ≤112 / scratch 0.
+
+Decisive d0 PP2048/TG128 interleaved A/B (6 order-reversed warm pairs):
+**+0.45% raw / +0.64% clock-normalized** TG, below the ≥1–2% gate; d16K 2 pairs
++3.28% / +2.31% (underpowered). Per-kernel trace: dense `mr_dot_single` GEMV
++9–10%, but MoE down `exl3_moe_dec_dot_mixed<2,true,4>` **−5.2% / −4.5%**
+from an occupancy cliff (VGPR 88→104 → 5→4 blocks/CU at 128 threads).
+Change reverted to HEAD, stale hipify mirror removed, deterministic rebuild
+restored `.so` `c3e00357…` and digest `0f74b523…`. Local implementer/verifier
+reports for Fix 1b are no longer on disk; figures above are from the preserved
+Fix 1c scout audit and the Fix 1b revert report.
+
+## Speed Fix 1c (REJECTED, reverted): selective `EXL3_GEMV_U_BOOST2=2` (2026-12-28)
+
+Tri-state compile gate in 3 files (+66/−34) in `exl3_gemv_tiles_rdna.cuh`,
+`exl3_gemv_kernel_rdna.cuh`, `exl3_gemv_multirow_rdna.cu`: `0` = HEAD/Fix 4,
+`1` = Fix 1b full boost, `2` = boost all paths except `c_fp32=true` MoE decode
+down (uniform, mixed-K, grouped, grouped-mixed), which keeps the base U table.
+`BOOST_U` is a `constexpr` template parameter (no runtime branch, no new global
+kernel instantiations: 1739 kernels in both arms). Gate 3 triggers `#error`.
+
+Code-object metadata (extracted from `.hip_fatbin`, as `rocprofv3` aborted on
+HSA init or hung with GPU idle): MoE down VGPR **81→81** (grouped 112→112)
+unchanged, dense `mr_dot_single` 59→64, gate/up 81→99 (grouped 111→134),
+vspill/scratch 0 everywhere. Absolute VGPR values differ from Fix 1b's traced
+88→104 due to compiler/build provenance, but the baseline-vs-selective down
+VGPR is identical. Correctness bit-exact: digest `0f74b523…` 4/4, prefill KLD
+0 (192/192, confident 186/186), teacher-forced decode KLD 0 (24/24, 23/23).
+
+Decisive d0 PP2048/TG128 A/B (8 order-reversed warm pairs, sclk-balanced
+~2885 MHz): **+0.016% raw / −0.006% clock-normalized** mean TG (median +0.272%
+/ +0.103%; 7/8 raw positive with one −2.0% outlier), PP −0.10% — no measurable
+gain inside ±5% clock/thermal noise. d16K 2-pair spot: +3.09% raw / +1.47%
+clock-normalized, but new arm averaged +1.6% higher sclk and 2 pairs is
+underpowered. Sparing down preserved occupancy while dense/gate-up gains netted
+to ~0 at d0. Verdict **REJECT**; source reverted to HEAD blobs, stale mirrors
+removed, `.so` restored `c3e00357…` and digest `0f74b523…` verified. Caveats:
+no fp16 reference; grouped `bsz≥4` paths checked only via static metadata; no
+per-kernel duration trace obtained.
+
 ## Upstream master sync (`a7c9ade`, 2026-12-28)
 
 Clean `--no-ff` merge of upstream `master` `a7c9ade2940f58281d77a556699ccb3c1bfe8454`
@@ -645,15 +691,53 @@ MTP `cache_seqlens` race with async HtoD; `eval/ppl.py` lazy `datasets` import
 and GGUF BOS handling (#839); HyV4Flash DFly2-LC MTP; Exaone4 `<think>` tags;
 chat-template inspector (`--no-system`).
 
-Correctness/performance status: **no build, GPU benchmark, digest or KLD was run
-for this sync**; the installed extension is still the pre-merge Fix 4 build
-`c3e00357052e5bbd2d0c43c10ec3d59d6658f61c1a7c379633c8e867c465c856`. A full
-ROCm extension rebuild plus the standard greedy digest + prefill/decode KLD gate
-is the immediate next step before any post-sync use or benchmark. Because the
-master delta has no kernel, env-default, dependency or model-loader change
-affecting Qwen4-35B-A3B PP2048/TG128, the earlier import-isolated upstream
+Merge commit `d2c01177` (parents `57a3f717` + `a7c9ade`, 16 files, +745/−131)
+is local and unpushed (published `release/main` `6e8b41bf`; local branch ahead).
+
+**Rebuild and correctness gates (2026-12-28, post-merge):** full ROCm extension
+rebuild `BUILD_EXIT=0`, 192/192 TUs, 395 pre-existing warnings / 0 errors
+(`build/build_upstream_sync.log`). Installed `.so` sha256
+`b3fafbd99ce076d54a5226f0af0da20de847d75af8c30db1c51b2b175bab3892` vs
+pre-merge Fix 4 `c3e00357052e5bbd2d0c43c10ec3d59d6658f61c1a7c379633c8e867c465c856`.
+Sha-asserted gates vs the pre-merge Fix 4 `.so` under the merged Python tree:
+greedy 24-token digest `0f74b52300a6151f112ee90b71483895153071e889b04222a93fdf2d98af01fa`
+3+3 repeats byte-identical; cache-less 192-pos prefill logits KLD 0, max abs
+diff 0, top-1 192/192 (confident 186/186); teacher-forced 24-step decode logits
+KLD 0, max abs diff 0, top-1 24/24 (confident 23/23); upstream Config/Model/
+Cache/Tokenizer/Generator/MTP paths clean with 0 Python warnings. The `.cu`
+delta is brace-only around an existing `else` body, consistent with bit-exactness.
+
+No post-sync benchmark or trace was run; upstream Generator/MTP/chat/eval
+changes are not independently re-benchmarked, and there is no fp16 reference.
+Because the master delta has no kernel, env-default, dependency or model-loader
+change affecting Qwen4-35B-A3B PP2048/TG128, the earlier import-isolated upstream
 `fd83de62` vs fork benchmark above remains a valid proxy within the ±5% clock
-caveat; the new upstream Generator/MTP/chat/eval changes are not re-benchmarked.
-Follow-ups from the audit: selective gated cherry-picks from upstream `dev`
-(`#797 EXL3_ROCM_GR_FIN_CPB`, `#781` QSA KV-block slicing, `#852` dynamic QSA
-score buffer) rather than merging all of `dev`.
+caveat. Follow-ups from the audit: selective gated cherry-picks from upstream
+`dev` (`#797 EXL3_ROCM_GR_FIN_CPB`, `#781` QSA KV-block slicing, `#852`
+dynamic QSA score buffer) rather than merging all of `dev`.
+
+## Profile refresh, knob sweep and CPU-fallback audit (2026-12-28)
+
+Local read-only profile refresh and CPU-fallback audit (reports not included in
+this repo; no new GPU timing in this integration step):
+
+- **Corrected steady decode:** ~39–41 ms/tok (**24.5–25.8 T/s**), ~0 host gap,
+  ~65.5 GB/s (~64.6% of the read roof). The earlier 52.6 ms/tok / ~19 T/s was
+  contaminated by a 1.15 s cold-start stall at decode step 2; the depth-
+  invariance conclusion (cold-start amortization) is unchanged.
+- **Top decode deficits:** dense GEMV dots 13.26 ms/tok, MoE gate/up 4.27 +
+  down 2.94, HC 8.37; `lm_head` 5.18 ms/tok at 97% of roof (already saturated).
+- **Prefill PP2048:** ~475–493 T/s; `exl3_moe_kernel` 31.3%, HC Triton 20.7%,
+  WMMA 11.3%, Hadamard 13.5%, torch glue 20–25%.
+- **Remaining levers are marginal:** Fix 6 (async/device-side MoE tier planning)
+  ceiling ≤1–2% PP because `.cpu()` / QSA sort are GPU-drain waits and Python
+  planning is ~0.02 s/chunk; Fix 2b is marginal/high-risk; speculative MTP is a
+  separate system-level path. Post-S1 knob sweep: all geometries safe and
+  digest-identical, none helps (`MOE_BPS=1` −8.7% PP, `MOE_PIPE=0` −28.5%,
+  `HALF_MOE_PIPE=0` −13.1%; `DEC_GROUP`/`GROUP` noise). HC Triton
+  `num_stages=2` / `BM=64` dead end; `GR_DECODE_UNROLL>5` no-op; Fix 3 skipped
+  (negative microbench, above).
+- **CPU-fallback audit:** no hot-path op is routed to CPU for missing ROCm
+  support; all host/sync sites are GPU-drain waits or deliberate. Stale doc
+  caveat about a missing gfx1152 WMMA table fixed above; optional
+  `gated_delta_rule.py:171` `.tolist()` cleanup is minor.
