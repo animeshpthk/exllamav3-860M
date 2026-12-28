@@ -627,3 +627,33 @@ Do **not** retry the 32/48-row ladder on this model (0% modeled gain) or
 +13–15% slower on `exl3_ld_g` saddr gather; see the local Fix 3 scout report).
 Next ranked levers: Fix 6 async/device-side MoE tier planning preserving wide
 tiles, or `lm_head` U-single bits 7–8 sweep (see the local roofline fix plan).
+
+## Upstream master sync (`a7c9ade`, 2026-12-28)
+
+Clean `--no-ff` merge of upstream `master` `a7c9ade2940f58281d77a556699ccb3c1bfe8454`
+(post-`v1.7.6`, 2026-12-25) into `gfx1152-tuning` on top of Fix 4 `57a3f717`.
+Delta from our fork base `fd83de62`: 16 commits / 14 files / +692/−128; zero
+overlap with our 39 fork-changed files, conflict-free (`git merge-tree` RC=0).
+Rebase was deliberately avoided to preserve published `release/main` (`6e8b41bf`)
+ancestry.
+
+Upstream contents: `version.py` `1.7.5 → 1.7.6`; Windows CI ROCm deps via
+`python -m pip`; brace-only `moe_unswizzle.cu` change (no arithmetic/launch
+change); Generator banned/stop-string checks before early returns (#841),
+failed-batch job cancellation, and pinned `draft_step_seqlens` to remove an
+MTP `cache_seqlens` race with async HtoD; `eval/ppl.py` lazy `datasets` import
+and GGUF BOS handling (#839); HyV4Flash DFly2-LC MTP; Exaone4 `<think>` tags;
+chat-template inspector (`--no-system`).
+
+Correctness/performance status: **no build, GPU benchmark, digest or KLD was run
+for this sync**; the installed extension is still the pre-merge Fix 4 build
+`c3e00357052e5bbd2d0c43c10ec3d59d6658f61c1a7c379633c8e867c465c856`. A full
+ROCm extension rebuild plus the standard greedy digest + prefill/decode KLD gate
+is the immediate next step before any post-sync use or benchmark. Because the
+master delta has no kernel, env-default, dependency or model-loader change
+affecting Qwen4-35B-A3B PP2048/TG128, the earlier import-isolated upstream
+`fd83de62` vs fork benchmark above remains a valid proxy within the ±5% clock
+caveat; the new upstream Generator/MTP/chat/eval changes are not re-benchmarked.
+Follow-ups from the audit: selective gated cherry-picks from upstream `dev`
+(`#797 EXL3_ROCM_GR_FIN_CPB`, `#781` QSA KV-block slicing, `#852` dynamic QSA
+score buffer) rather than merging all of `dev`.
