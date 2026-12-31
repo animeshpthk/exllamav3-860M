@@ -11,7 +11,8 @@
 // built from the library's tuned configs plus local tuning, then the library's own
 // rule -- exact (M,N,K) hit, else the entries with the closest K, then the closest (M,N)
 // by squared distance. The chosen entry's route flags decide whether the call runs here
-// or on hipBLAS for its output dtype. Tables: gfx1151 (library + local tuning), gfx1100/gfx1101
+// or on hipBLAS for its output dtype. Tables: gfx1151 (library + local tuning), gfx1152
+// (locally tuned 24 shapes, using gfx1151's kernel bodies), gfx1100/gfx1101
 // (library only: fp32 output, m >= 512). Anything else (gfx1200/1201, gfx1150, ...) has no
 // table and stays on hipBLAS.
 // =============================================================================
@@ -44,6 +45,7 @@ struct Exl3WmmaTable
     const Exl3WmmaEntry* entries;
     int count;
     int min_m;      // > 0 for tables without local tuning
+    const char* arch;  // gcnArchName the table was tuned for (exact match preferred)
 };
 
 // Entry point used by hgemm_gemmex_impl (hgemm.cpp). Returns false, having

@@ -8,7 +8,7 @@
 //
 // Routed only when all of these hold (anything else falls back, never errors):
 //   - EXL3_ROCM_WMMA_GEMM != 0 (default 1); for fp16 output also EXL3_ROCM_WMMA_GEMM_F16 != 0
-//   - the device's gcnArchName has a table (gfx1151; gfx1100/gfx1101 via gfx1100's)
+//   - the device's gcnArchName has a table (gfx1151, gfx1152; gfx1100/gfx1101 via gfx1100's)
 //   - the selected table entry's route flag for the output dtype is set, and m >= table->min_m.
 //     EXL3_ROCM_WMMA_GEMM=2 skips these two policy checks; EXL3_ROCM_WMMA_GEMM_CFG=<i> pins cfg i.
 //   - m >= EXL3_ROCM_WMMA_GEMM_MIN_M (default 9)
@@ -36,21 +36,35 @@ static int wmma_env_int(const char* name, int dflt)
     return (e && *e) ? atoi(e) : dflt;
 }
 
-// Arch bit of a device (0 = no table), from gcnArchName with any ":feature" suffix removed.
+// gcnArchName of a device, any ":feature" suffix removed. Cached per device; torch caches
+// the properties themselves.
+static const char* wmma_arch_name(int device)
+{
+    static char cache[EXL3_WMMA_MAX_DEVICES][64];
+    static bool known[EXL3_WMMA_MAX_DEVICES];
+    if (device < 0 || device >= EXL3_WMMA_MAX_DEVICES) return "";
+    if (!known[device])
+    {
+        const auto* prop = at::cuda::getDeviceProperties(device);
+        strncpy(cache[device], prop->gcnArchName, sizeof(cache[device]) - 1);
+        cache[device][sizeof(cache[device]) - 1] = 0;
+        char* colon = strchr(cache[device], ':');
+        if (colon) *colon = 0;
+        known[device] = true;
+    }
+    return cache[device];
+}
+
+// Arch bit of a device (0 = no table), i.e. which kernel bodies its gcnArchName can run
 static int wmma_arch_bit(int device)
 {
     static int cache[EXL3_WMMA_MAX_DEVICES];
     static bool known[EXL3_WMMA_MAX_DEVICES];
     if (device < 0 || device >= EXL3_WMMA_MAX_DEVICES) return 0;
     if (known[device]) return cache[device];
-    const auto* prop = at::cuda::getDeviceProperties(device);
-    char arch[64];
-    strncpy(arch, prop->gcnArchName, sizeof(arch) - 1);
-    arch[sizeof(arch) - 1] = 0;
-    char* colon = strchr(arch, ':');
-    if (colon) *colon = 0;
+    const char* arch = wmma_arch_name(device);
     int bit = 0;
-    if (!strcmp(arch, "gfx1151")) bit = EXL3_WMMA_ARCH_GFX1151;
+    if (!strcmp(arch, "gfx1151") || !strcmp(arch, "gfx1152")) bit = EXL3_WMMA_ARCH_GFX1151;
     else if (!strcmp(arch, "gfx1100") || !strcmp(arch, "gfx1101")) bit = EXL3_WMMA_ARCH_GFX1100;
     cache[device] = bit;
     known[device] = true;
@@ -115,9 +129,15 @@ static bool wmma_gemm_try_impl
 
     const int bit = wmma_arch_bit(device);
     if (!bit) return false;
+    // Exact arch-name match first (gfx1152 shares gfx1151's kernel bodies but has its own
+    // tuned table), then any table for the same kernel bit
     const Exl3WmmaTable* table = nullptr;
+    const char* arch = wmma_arch_name(device);
     for (const Exl3WmmaTable& t : exl3_wmma_tables)
-        if (t.arch_bit == bit) table = &t;
+        if (t.arch && !strcmp(t.arch, arch)) { table = &t; break; }
+    if (!table)
+        for (const Exl3WmmaTable& t : exl3_wmma_tables)
+            if (t.arch_bit == bit) table = &t;
     if (!table) return false;
 
     const int ei = wmma_select(table->entries, table->count, size_m, size_n, size_k);

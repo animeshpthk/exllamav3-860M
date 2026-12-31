@@ -586,9 +586,40 @@ static const Exl3WmmaEntry exl3_wmma_entries_gfx1100[14] =
     { 65536, 2048, 2048, 15, 1 },
 };
 
-// arch bit, entries, count, min m (untuned tables stay near the library's M >= 1024 domain)
+// gfx1152 (Krackan / Radeon 860M): 24 shapes, locally tuned by tools/tune_wmma.py on the
+// traced shape set with the gfx1151 kernels. M, N, K, config, route (1 = fp32 out, 2 = fp16 out)
+static const Exl3WmmaEntry exl3_wmma_entries_gfx1152[24] =
+{
+    { 255, 2048, 512, 3, 1 },
+    { 1792, 2048, 512, 3, 1 },
+    { 2048, 2048, 512, 3, 1 },
+    { 255, 32, 2048, 1, 1 },
+    { 255, 256, 2048, 2, 1 },
+    { 255, 512, 2048, 1, 2 },
+    { 255, 640, 2048, 0, 2 },
+    { 255, 4096, 2048, 3, 1 },
+    { 255, 8192, 2048, 3, 2 },
+    { 1792, 32, 2048, 15, 1 },
+    { 1792, 256, 2048, 15, 1 },
+    { 1792, 512, 2048, 0, 2 },
+    { 1792, 640, 2048, 12, 2 },
+    { 1792, 4096, 2048, 3, 1 },
+    { 1792, 8192, 2048, 3, 2 },
+    { 2048, 32, 2048, 15, 1 },
+    { 2048, 256, 2048, 15, 1 },
+    { 2048, 512, 2048, 3, 2 },
+    { 2048, 640, 2048, 10, 2 },
+    { 2048, 4096, 2048, 3, 1 },
+    { 2048, 8192, 2048, 3, 2 },
+    { 255, 2048, 4096, 15, 1 },
+    { 1792, 2048, 4096, 15, 1 },
+    { 2048, 2048, 4096, 15, 1 },
+};
+
+// arch bit, entries, count, min m (untuned tables stay near the library's M >= 1024 domain), arch name
 static const Exl3WmmaTable exl3_wmma_tables[] =
 {
-    { 1, exl3_wmma_entries_gfx1151, 532, 0 },  // gfx1151
-    { 2, exl3_wmma_entries_gfx1100, 14, 512 },  // gfx1100
+    { 1, exl3_wmma_entries_gfx1151, 532, 0, "gfx1151" },
+    { 2, exl3_wmma_entries_gfx1100, 14, 512, "gfx1100" },
+    { 1, exl3_wmma_entries_gfx1152, 24, 0, "gfx1152" },
 };
