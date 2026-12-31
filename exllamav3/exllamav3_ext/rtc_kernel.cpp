@@ -7,6 +7,7 @@
 #include "gpu_guard.h"
 #include <c10/util/Exception.h>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -222,6 +223,21 @@ void RTCKernel::launch_py(std::tuple<int, int, int> grid, py::sequence args, int
            ma.ptrs.empty() ? nullptr : ma.ptrs.data(), stream, shared_override);
 }
 
+// RTC kernels compile from an isolated in-memory header VFS and do not see host -D
+// flags. Forward the EXL3_GEMV_U_BOOST off switch as an RTC compile define so
+// -DEXL3_GEMV_U_BOOST=0 at extension build time or EXL3_GEMV_U_BOOST=0 in the
+// environment restores the previous U table. Default (1) leaves RTC options
+// unchanged.
+static bool rtc_gemv_u_boost_off()
+{
+    const char* env = std::getenv("EXL3_GEMV_U_BOOST");
+    if (env) return atoi(env) == 0;
+#if defined(EXL3_GEMV_U_BOOST)
+    return EXL3_GEMV_U_BOOST == 0;
+#endif
+    return false;
+}
+
 std::shared_ptr<RTCKernel> rtc_get_or_compile
 (
     int device_id,
@@ -247,7 +263,10 @@ std::shared_ptr<RTCKernel> rtc_get_or_compile
     {
         py::gil_scoped_acquire gil;
         py::module_ rtc_mod = py::module_::import("exllamav3.util.rtc");
-        py::bytes img = rtc_mod.attr("compile_for_cpp")(source_paths, defines, options, device_id);
+        std::vector<std::pair<std::string, std::string>> rtc_defines(defines);
+        if (rtc_gemv_u_boost_off())
+            rtc_defines.emplace_back("EXL3_GEMV_U_BOOST", "0");
+        py::bytes img = rtc_mod.attr("compile_for_cpp")(source_paths, rtc_defines, options, device_id);
         char* buf = nullptr;
         Py_ssize_t len = 0;
         TORCH_CHECK(PyBytes_AsStringAndSize(img.ptr(), &buf, &len) == 0, "rtc_get_or_compile: invalid bytes returned");
