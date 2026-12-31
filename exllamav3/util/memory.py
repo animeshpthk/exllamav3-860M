@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from dataclasses import dataclass
 from collections import deque
 import torch
@@ -84,6 +85,94 @@ def set_memory_fraction_use(
 def unset_memory_fraction(active_devices: list[int]):
     for i in active_devices:
         torch.cuda.set_per_process_memory_fraction(1.0, device = i)
+
+
+CACHE_OOM_HINTS = (
+    "lower max_seq_len / cache max_num_tokens",
+    "use 8-bit KV (EXL3_CACHE_BITS=8 / CacheLayer_quant / cache_mode 8,8) to cut KV storage ~40%",
+    "EXL3_EXPANDABLE_SEGMENTS=1 reduces allocator fragmentation (opt-in trade-off on gfx1152: ~9% d0 PP2048 regression and hard HSA fault risk near full GTT)",
+    "close other GPU users (TabbyAPI / other processes)",
+)
+
+SCRATCH_OOM_HINTS = (
+    "reduce batch size or prompt length / prefill chunk (EXL3_PREFILL_SUB_CHUNK, default 4096)",
+    "EXL3_MOE_FUSED_DET=0 for MoE deterministic scratch (lower memory, non-deterministic accumulation)",
+    "lower max_seq_len or use 8-bit KV (EXL3_CACHE_BITS=8 / CacheLayer_quant) to free headroom for scratch",
+    "close other GPU users",
+)
+
+
+def is_oom_error(e: BaseException) -> bool:
+    """Recognize PyTorch/HIP/CUDA allocation failures without swallowing unrelated errors."""
+    if e.__class__.__name__ == "OutOfMemoryError":
+        return True
+    return "out of memory" in str(e).lower()
+
+
+def format_device_headroom(device) -> str:
+    """One-line capacity / free / reusable summary for allocation failure messages (error path only)."""
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type != "cuda":
+        return str(dev)
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    try:
+        free, total = device_mem_info(idx)
+        allocated = torch.cuda.memory_allocated(idx)
+        reserved = torch.cuda.memory_reserved(idx)
+    except Exception:
+        return str(dev)
+    reusable = free + max(0, reserved - allocated)
+    return (f"cuda:{idx} (total {total >> 20} MiB, free {free >> 20} MiB, "
+            f"torch allocated {allocated >> 20} MiB / reserved {reserved >> 20} MiB, "
+            f"reusable {reusable >> 20} MiB)")
+
+
+def oom_error(
+    component: str,
+    original: BaseException,
+    device = None,
+    requested_bytes: int | None = None,
+    details: str = "",
+    hints: tuple[str, ...] | list[str] | str = (),
+):
+    """Raise an actionable OOM message preserving the original exception type and cause."""
+    parts = [f"{component}: out of memory"]
+    if requested_bytes is not None:
+        parts.append(f"requested {int(requested_bytes) >> 20} MiB ({int(requested_bytes)} B)")
+    if device is not None:
+        parts.append(f"on {format_device_headroom(device)}")
+    if details:
+        parts.append(details)
+    cause = str(original).strip()
+    if cause:
+        parts.append(f"[{cause.splitlines()[0][:300]}]")
+    hint_str = "; ".join(hints) if not isinstance(hints, str) else hints
+    if hint_str:
+        parts.append(f"Remediation: {hint_str}")
+    msg = " ".join(parts)
+    try:
+        exc = type(original)(msg)
+    except Exception:
+        exc = torch.cuda.OutOfMemoryError(msg)
+    raise exc from original
+
+
+@contextmanager
+def oom_context(
+    component: str,
+    device = None,
+    requested_bytes: int | None = None,
+    details: str = "",
+    hints: tuple[str, ...] | list[str] | str = (),
+):
+    """Enrich allocation OOMs raised inside the block; non-OOM errors pass through untouched."""
+    try:
+        yield
+    except Exception as e:
+        if is_oom_error(e):
+            oom_error(component, e, device = device, requested_bytes = requested_bytes,
+                      details = details, hints = hints)
+        raise
 
 
 # Automatic garbage collection paused for a block. Loading a module creates several Python objects
