@@ -238,6 +238,40 @@ static bool rtc_gemv_u_boost_off()
     return false;
 }
 
+#if defined(USE_ROCM)
+// MoE-pipe waves-per-EU relief for gfx1152: WPE=8 forces <=128 VGPR/wave and
+// spills 77-118 VGPR + 312-396 B private in the pipelined MoE mainloop.
+// Default 4 (clamped to 1..8). Off switch: EXL3_MOE_PIPE_WPE=8 at runtime or
+// -DEXL3_MOE_PIPE_WPE=8 at extension build time. The header default is also 8,
+// so WPE=8 omits the RTC define and keeps compile options / RTC cache keys
+// identical to the old build. Values 1..7 forward -DRTC_EXL3_MOE_PIPE_WPE=<n>
+// to hipRTC for sources using rtc_kernels/exl3_moe.cuh, giving distinct RTC
+// cache keys per value. Only the launch-bounds attribute changes; arithmetic
+// order and numerics are unchanged.
+static int rtc_moe_pipe_wpe()
+{
+    int wpe = 4;
+#if defined(EXL3_MOE_PIPE_WPE)
+    wpe = EXL3_MOE_PIPE_WPE;
+#endif
+    const char* env = std::getenv("EXL3_MOE_PIPE_WPE");
+    if (env && *env)
+    {
+        char* end = nullptr;
+        long v = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0') wpe = (int) v;
+    }
+    return wpe < 1 ? 1 : (wpe > 8 ? 8 : wpe);
+}
+
+static bool rtc_uses_moe_kernel(const std::vector<std::string>& source_paths)
+{
+    for (const auto& p : source_paths)
+        if (p == "rtc_kernels/exl3_moe.cuh") return true;
+    return false;
+}
+#endif
+
 std::shared_ptr<RTCKernel> rtc_get_or_compile
 (
     int device_id,
@@ -250,7 +284,13 @@ std::shared_ptr<RTCKernel> rtc_get_or_compile
     int shared_bytes
 )
 {
-    const std::string full_key = std::to_string(device_id) + ":" + cache_key;
+#if defined(USE_ROCM)
+    const int moe_wpe = rtc_uses_moe_kernel(source_paths) ? rtc_moe_pipe_wpe() : 8;
+#else
+    const int moe_wpe = 8;
+#endif
+    const std::string full_key = std::to_string(device_id) + ":" + cache_key +
+        (moe_wpe != 8 ? (":wpe" + std::to_string(moe_wpe)) : "");
     {
         std::shared_lock<std::shared_mutex> lock(g_rtc_cache_mu);
         auto it = g_rtc_cache.find(full_key);
@@ -266,6 +306,8 @@ std::shared_ptr<RTCKernel> rtc_get_or_compile
         std::vector<std::pair<std::string, std::string>> rtc_defines(defines);
         if (rtc_gemv_u_boost_off())
             rtc_defines.emplace_back("EXL3_GEMV_U_BOOST", "0");
+        if (moe_wpe != 8)
+            rtc_defines.emplace_back("RTC_EXL3_MOE_PIPE_WPE", std::to_string(moe_wpe));
         py::bytes img = rtc_mod.attr("compile_for_cpp")(source_paths, rtc_defines, options, device_id);
         char* buf = nullptr;
         Py_ssize_t len = 0;

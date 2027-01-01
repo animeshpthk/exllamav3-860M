@@ -36,6 +36,10 @@
     #else
         #include "rtc_kernels/exl3_gemm_inner_rdna.cuh"
     #endif
+    // Default 8 reproduces the original launch bounds. On ROCm, rtc_kernel.cpp
+    // forwards -DRTC_EXL3_MOE_PIPE_WPE=<n> from EXL3_MOE_PIPE_WPE (default 4,
+    // range 1..8); off switch is EXL3_MOE_PIPE_WPE=8 or host
+    // -DEXL3_MOE_PIPE_WPE=8 (no RTC define, old cache keys/HSACOs).
     #ifndef RTC_EXL3_MOE_PIPE_WPE
         #define RTC_EXL3_MOE_PIPE_WPE 8
     #endif
