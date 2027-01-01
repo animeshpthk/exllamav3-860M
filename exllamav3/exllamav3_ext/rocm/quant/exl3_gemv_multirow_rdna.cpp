@@ -99,7 +99,7 @@ static Exl3GemvMrParams* exl3_gemv_mr_param_block_slot(int device, int slot, boo
         if (cudaMemset(p, 0, sizeof(Exl3GemvMrParams)) != cudaSuccess)
         {
             (void) cudaGetLastError();
-            cudaFree(p);
+            (void) cudaFree(p);
             return nullptr;
         }
         blocks[device][slot] = (Exl3GemvMrParams*) p;
