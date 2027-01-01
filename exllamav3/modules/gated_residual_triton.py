@@ -11,6 +11,11 @@ from ..ext import exllamav3_ext as ext
 # Row slab size for bounding dm_h / t_buf / rmr transient workspace on long prefill chunks; 0 disables
 _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 
+# Unpack upx_h to a K-contiguous (H, D, RANK) up_t for _gr_gate_4stream_kernel, avoiding the
+# intermediate reshape temp and the serialized 16-bit LDS lowering on Triton/ROCm; =0 restores
+# the old coalesced (H, RANK, D) up_t path.
+_GR_GATE_KCONTIG = os.environ.get("EXL3_HC_GATE_KCONTIG", "1") != "0"
+
 # Fast non-TP fp16 Tensor-Core prefill path for GatedResidual (see hyperconnections.py):
 #
 #   if HAS_APPLY:
@@ -28,8 +33,10 @@ _gr_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 #      hc_apply), online per-row scaling to prevent fp16 overflow on massive activations, and fp16
 #      Tensor-Core dot into dm_h (H, R, M) + rmr (R, H).
 #   2. _gr_reduce_latent_kernel: reduces dm_h across H -> t (R, RANK) fp16 + post (R, H) fp32.
-#   3. unpack upx_h -> transient up_t (H, RANK, D) + _gr_gate_4stream_kernel: loads t once per K
-#      tile across all H=4 streams, fuses sigmoid(g) * (s * rmr * w_h) -> mixed (R, D) fp16.
+#   3. _gr_gate_4stream_kernel: loads t once per K tile across all H=4 streams, fuses
+#      sigmoid(g) * (s * rmr * w_h) -> mixed (R, D) fp16. upx_h is unpacked either to a
+#      K-contiguous up_t (H, D, RANK) (EXL3_HC_GATE_KCONTIG=1) or to a coalesced
+#      up_t (H, RANK, D) (=0).
 #
 # Under TP ("backend" in params), GatedResidual keeps the deterministic int8 gr_mix_tiled path so
 # replicated routing remains bit-identical across heterogeneous GPUs.
@@ -196,7 +203,7 @@ def _gr_reduce_latent_kernel(
 @triton.jit(do_not_specialize = ["R"])
 def _gr_gate_4stream_kernel(
     t,          # (R, RANK) fp16
-    up_t,       # (H, RANK, D) fp16, coalesced along D
+    up_t,       # (H, RANK, D) fp16 when K_CONTIG=False, (H, D, RANK) fp16 when True
     s,          # (R, H, D) fp32
     rmr,        # (R, H) fp32
     w_h,        # (H, D) fp16
@@ -209,6 +216,7 @@ def _gr_gate_4stream_kernel(
     BD: tl.constexpr,
     BK: tl.constexpr,
     GROUP_M: tl.constexpr,
+    K_CONTIG: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_m = tl.cdiv(R, BM)
@@ -231,13 +239,19 @@ def _gr_gate_4stream_kernel(
     g3 = tl.zeros((BM, BD), dtype = tl.float32)
 
     u_stride_h: tl.constexpr = RANK * D
-    u_base = up_t + od[None, :]
+    if K_CONTIG:
+        u_base = up_t + od[None, :].to(tl.int64) * RANK
+    else:
+        u_base = up_t + od[None, :]
     t_base = t + om[:, None].to(tl.int64) * RANK
 
     for k0 in range(0, RANK, BK):
         ok = k0 + tl.arange(0, BK)
         tt = tl.load(t_base + ok[None, :], mask = vm[:, None], other = 0.0)
-        u_off = ok[:, None] * D
+        if K_CONTIG:
+            u_off = ok[:, None]
+        else:
+            u_off = ok[:, None] * D
         g0 = tl.dot(tt, tl.load(u_base + 0 * u_stride_h + u_off, eviction_policy = "evict_last"), g0)
         g1 = tl.dot(tt, tl.load(u_base + 1 * u_stride_h + u_off, eviction_policy = "evict_last"), g1)
         g2 = tl.dot(tt, tl.load(u_base + 2 * u_stride_h + u_off, eviction_policy = "evict_last"), g2)
@@ -328,9 +342,15 @@ def gr_mix_triton(
         rmr_buf = _ws(dev, (sub, H), torch.float)
         t_buf_full = _ws(dev, (sub, rank), torch.half)
 
-        # Unpack upx_h (H, D // 4, RANK, 4) -> transient coalesced up_t (H, RANK, D) once for all slabs
-        up_t = _ws(dev, (H, rank, D), torch.half)
-        up_t.copy_(upx_h.permute(0, 2, 1, 3).reshape(H, rank, D))
+        if _GR_GATE_KCONTIG:
+            # Unpack upx_h (H, D // 4, RANK, 4) -> transient K-contiguous up_t (H, D, RANK) in one
+            # view copy (no intermediate reshape temp); makes the gate kernel's B operand K-contiguous
+            up_t = _ws(dev, (H, D, rank), torch.half)
+            up_t.view(H, D // 4, 4, rank).copy_(upx_h.permute(0, 1, 3, 2))
+        else:
+            # Unpack upx_h (H, D // 4, RANK, 4) -> transient coalesced up_t (H, RANK, D) once for all slabs
+            up_t = _ws(dev, (H, rank, D), torch.half)
+            up_t.copy_(upx_h.permute(0, 2, 1, 3).reshape(H, rank, D))
 
         y_dtype_key = y_prev.dtype if has_apply else torch.float
 
@@ -386,7 +406,7 @@ def gr_mix_triton(
             gate_cands,
             lambda c: shared_bytes(
                 _gr_gate_4stream_kernel,
-                (t_buf_full, up_t, s3[:sub], rmr_buf, w_h, mixed[:sub], sub, H, D, rank, c[0], c[1], c[2], 8),
+                (t_buf_full, up_t, s3[:sub], rmr_buf, w_h, mixed[:sub], sub, H, D, rank, c[0], c[1], c[2], 8, _GR_GATE_KCONTIG),
                 num_warps = c[3], num_stages = c[4],
             ),
         )
@@ -421,7 +441,7 @@ def gr_mix_triton(
             # Kernel 3: fused 4-stream gate + stream blend
             _gr_gate_4stream_kernel[(triton.cdiv(Rn, bm2) * (D // bd2),)](
                 t_buf, up_t, s_sub, rmr, w_h, mixed_sub, Rn,
-                H, D, rank, bm2, bd2, bk2, 8,
+                H, D, rank, bm2, bd2, bk2, 8, _GR_GATE_KCONTIG,
                 num_warps = nw2, num_stages = ns2,
             )
 
