@@ -7,6 +7,7 @@ from ..modules.attn import prepare_for_attn
 from ..modules.hyperconnections import hc_flush
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..util.memory import (
+    CACHE_OOM_HINTS,
     set_memory_fraction_reserve,
     set_memory_fraction_use,
     unset_memory_fraction,
@@ -15,6 +16,8 @@ from ..util.memory import (
     free_mem,
     device_mem_info,
     gc_paused,
+    format_device_headroom,
+    oom_context,
 )
 from ..util.progress import ProgressBar
 from ..util.tensor import g_tensor_cache
@@ -70,6 +73,101 @@ def _unload_keep_pinned(module):
     finally:
         for i, m in keep:
             module.modules.insert(i, m)
+
+
+_AUTOSPLIT_OOM_HINTS = CACHE_OOM_HINTS + (
+    "reduce max_batch_size, EXL3_PREFILL_SUB_CHUNK (default 4096), or EXL3_MOE_FUSED_DET=0 to lower prefill scratch",
+    "lower EXL3_AUTOSPLIT_MARGIN_MB (default 256) / EXL3_AUTOSPLIT_PREPARE=0 only if you accept a tighter fit",
+)
+
+
+def _autosplit_oom_message(
+    cache_weakrefs: dict,
+    config: Config,
+    active_devices: list[int],
+    touched_devices: list[int],
+    device_budget: dict,
+    max_transient: dict,
+    autosplit_margin: int,
+    module_key: str,
+    last_error: BaseException | None,
+) -> str:
+    """Build an actionable terminal autosplit OOM message from stats already gathered during load."""
+    caches = []
+    for ref in cache_weakrefs.values():
+        c = ref()
+        if c is not None:
+            caches.append(c)
+    bpt = 0.0
+    cache_tokens = int(getattr(config, "max_seq_len", 0) or 0)
+    cache_desc = []
+    for c in caches:
+        layer_bpt = 0.0
+        for layer in getattr(c, "layers", {}).values():
+            try:
+                layer_bpt += float(layer.storage_size()) / max(1, layer.max_num_tokens)
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+        bpt += layer_bpt
+        lt = getattr(c, "layer_type", None)
+        lt_name = lt.__name__ if isinstance(lt, type) else type(lt).__name__
+        sample_layer = next(iter(getattr(c, "layers", {}).values()), None)
+        n_tok = int(getattr(c, "max_num_tokens", 0) or 0)
+        cache_tokens = max(cache_tokens, n_tok)
+        cache_desc.append(
+            f"{lt_name}(k/v={getattr(sample_layer, 'k_bits', 16)}/{getattr(sample_layer, 'v_bits', 16)} bits, "
+            f"{n_tok} tokens, {layer_bpt:.0f} B/token)"
+        )
+
+    dev_lines = []
+    headrooms = []
+    for i in (touched_devices or active_devices):
+        if i >= torch.cuda.device_count():
+            continue
+        free_now, total = device_mem_info(i)
+        alloc_now = torch.cuda.memory_allocated(i)
+        res_now = torch.cuda.memory_reserved(i)
+        reusable = free_now + max(0, res_now - alloc_now)
+        transient = max_transient.get(i, 0)
+        budget = device_budget.get(i)
+        headroom = max(0, reusable - transient - autosplit_margin)
+        headrooms.append(headroom)
+        dev_lines.append(
+            f"cuda:{i}: total {total >> 20} MiB, free {free_now >> 20} MiB, torch allocated "
+            f"{alloc_now >> 20} MiB / reserved {res_now >> 20} MiB (reusable {reusable >> 20} MiB), "
+            f"autosplit budget {f'{budget >> 20} MiB' if budget is not None else 'n/a'}, "
+            f"largest transient {transient >> 20} MiB, margin {autosplit_margin >> 20} MiB, "
+            f"cache headroom ~{headroom >> 20} MiB"
+        )
+
+    lines = [
+        f"Insufficient VRAM in autosplit for model and cache: could not place {module_key} "
+        f"after trying {len(active_devices)} device(s)."
+    ]
+    if last_error is not None:
+        cause = str(last_error).strip().splitlines()[0][:300]
+        if cause:
+            lines.append(f"Last allocation error: {cause}")
+    if cache_desc:
+        req_cache_bytes = bpt * cache_tokens
+        lines.append("KV cache: " + ", ".join(cache_desc) +
+                     f"; total {bpt:.0f} B/token, requested {cache_tokens} tokens = {int(req_cache_bytes) >> 20} MiB")
+    if dev_lines:
+        lines.append("Device state: " + " | ".join(dev_lines))
+    hints = _AUTOSPLIT_OOM_HINTS
+    if headrooms and bpt > 0:
+        headroom_bytes = min(headrooms)
+        est_tokens = int(headroom_bytes // bpt)
+        shortfall_tokens = max(0, cache_tokens - est_tokens)
+        shortfall_bytes = max(0, bpt * cache_tokens - headroom_bytes)
+        lines.append(
+            f"Estimated max feasible max_seq_len ~{est_tokens} tokens on the tightest device "
+            f"(shortfall ~{shortfall_tokens} tokens / {int(shortfall_bytes) >> 20} MiB at {cache_tokens} tokens; "
+            "approximate: after largest transient and margin, excluding allocator fragmentation)"
+        )
+        hints = (f"lower max_seq_len / cache max_num_tokens (currently {cache_tokens}, try <= {est_tokens})",) + hints[1:]
+    lines.append("Remediation: " + "; ".join(hints))
+    return "\n".join(lines)
 
 
 def _autosplit_tap_counts(export_state_layers) -> dict[int, int]:
@@ -145,7 +243,17 @@ class Model_LSMixin(ABC):
                         # Pinned modules leave the arena alone: their slab slices would keep whole
                         # blocks resident after the weights move to host memory
                         config.stc.begin_deferred_load(arena = not pin)
-                    module.load(torch.device("cpu") if module.caps.get("prefer_cpu") else device)
+                    try:
+                        with oom_context(
+                            f"model load {module.key} (weights)",
+                            device = None if module.caps.get("prefer_cpu") else device,
+                            hints = _AUTOSPLIT_OOM_HINTS,
+                        ):
+                            module.load(torch.device("cpu") if module.caps.get("prefer_cpu") else device)
+                    except BaseException:
+                        if defer:
+                            config.stc.abort_deferred_load()
+                        raise
                     if defer:
                         config.stc.end_deferred_load()
                 if pin:
@@ -260,6 +368,7 @@ class Model_LSMixin(ABC):
         params: dict,
     ):
         current_device_i = 0
+        last_error = None
         backup_shape, backup_dtype = self.default_load_shape_dtype(max_chunk_size)
         dummy_state = None
         prev_load_device = None
@@ -344,8 +453,9 @@ class Model_LSMixin(ABC):
                 config.stc.abort_deferred_load()
                 if e.__class__.__name__ == "OutOfMemoryError" or "out of memory" in str(e):
                     raise RuntimeError(
-                        f"Insufficient VRAM on {attn_dev} for the {len(pinned)} attention modules pinned there: "
-                        f"{str(e).splitlines()[0][:200]}"
+                        f"Insufficient VRAM on {format_device_headroom(attn_dev)} for the "
+                        f"{len(pinned)} attention modules pinned there: {str(e).splitlines()[0][:200]}. "
+                        f"Remediation: {'; '.join(_AUTOSPLIT_OOM_HINTS)}"
                     ) from e
                 raise
             if verbose:
@@ -569,6 +679,7 @@ class Model_LSMixin(ABC):
 
                     # We're not good
                     except Exception as e:
+                        last_error = e
                         config.stc.abort_deferred_load()
                         if e.__class__.__name__ == "OutOfMemoryError" or \
                             "CUDA out of memory" in str(e) or \
@@ -622,7 +733,42 @@ class Model_LSMixin(ABC):
                         free_mem()
                         current_device_i += 1
                         if current_device_i >= len(active_devices):
-                            raise RuntimeError("Insufficient VRAM in split for model and cache")
+                            # Compute diagnostics before releasing weights, so the reported headroom
+                            # describes the failing state rather than the post-cleanup state
+                            msg = _autosplit_oom_message(
+                                cache_weakrefs = cache_weakrefs,
+                                config = config,
+                                active_devices = active_devices,
+                                touched_devices = touched_devices,
+                                device_budget = device_budget,
+                                max_transient = max_transient,
+                                autosplit_margin = autosplit_margin,
+                                module_key = module.key,
+                                last_error = last_error,
+                            )
+                            # Final failure: release all placed modules and early pinned attention
+                            # children so a caller catching this error sees no half-initialized state
+                            cleanup_errors = []
+                            for m in modules:
+                                try:
+                                    m.unload()
+                                except Exception as ce:
+                                    cleanup_errors.append(f"{m.key}: {ce}")
+                            for sm in pinned:
+                                try:
+                                    sm.unload()
+                                except Exception as ce:
+                                    cleanup_errors.append(f"{sm.key}: {ce}")
+                            for am_list in attached_modules.values():
+                                for am in am_list:
+                                    try:
+                                        am.unload()
+                                    except Exception as ce:
+                                        cleanup_errors.append(f"{am.key}: {ce}")
+                            free_mem()
+                            if cleanup_errors:
+                                msg += "\nCleanup warnings: " + "; ".join(cleanup_errors[:4])
+                            raise RuntimeError(msg) from last_error
                         continue
 
                     # On to next module
