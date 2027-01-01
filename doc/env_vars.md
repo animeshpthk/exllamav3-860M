@@ -414,6 +414,18 @@ the path wherever its hard constraints allow (testing).
 Weight-extraction strategy inside the fp16 GEMV kernel: `-1` picks per bitrate (default), `0`
 forces shuffle extraction, `1` forces shared-memory staging. Testing only.
 
+### `EXL3_GEMV_U_BOOST` (ROCm; default: `1` on gfx1152, `0` elsewhere)
+
+Deeper k-tile load pipeline (`U` table) in the RDNA GEMV tiles core (`rtc_gemv_rdna_core.cuh`): U
+batches more k-tile loads before the first decode while `rtc_exl3_tiles_step` still decodes and
+accumulates in k order, so the `fdot2` sequence and final values are unchanged. Measured on
+gfx1152: +3.64% clock-normalized TG512 over 6 order-reversed pairs (6/6 positive), 84 + 64 greedy
+tokens byte-identical; the off path reproduces 86/86 baseline `.text` hashes. Other architectures
+keep the upstream table by default; set `EXL3_GEMV_U_BOOST=1` to opt in. Explicit
+`EXL3_GEMV_U_BOOST=1/0` at runtime or `-DEXL3_GEMV_U_BOOST=1/0` at extension build time overrides
+the arch default on any target. The disabled path forwards `-DEXL3_GEMV_U_BOOST=0` to hipRTC,
+giving distinct compile options and cache keys in RTC's isolated header VFS.
+
 ### `EXL3_INT8_GEMV` (default: `2`)
 
 Fused int8-activation GEMV for tensors quantized with the mul1 codebook: one cooperative launch

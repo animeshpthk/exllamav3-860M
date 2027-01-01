@@ -93,6 +93,17 @@ RTC_INLINE u32 rtc_exl3_ld_l(const char* base, u32 off)
     #define EXL3_HALF_U_T1 4
 #endif
 
+// Deeper k-tile load pipeline for the RDNA tiles core. Default 1 on gfx1152,
+// 0 elsewhere (rtc_kernel.cpp forwards -DEXL3_GEMV_U_BOOST=0 to hipRTC for the
+// disabled/default-off path); EXL3_GEMV_U_BOOST=1/0 at runtime or
+// -DEXL3_GEMV_U_BOOST=1/0 at extension build time overrides on any arch.
+// U only batches k-tile loads before the first decode; rtc_exl3_tiles_step
+// still decodes and accumulates in k order, so the fdot2 sequence and final
+// values are unchanged.
+#ifndef EXL3_GEMV_U_BOOST
+    #define EXL3_GEMV_U_BOOST 1
+#endif
+
 template <int KA, int M, int T>
 RTC_INLINE constexpr int rtc_exl3_tiles_u_half_splitk()
 {
@@ -107,15 +118,24 @@ RTC_INLINE constexpr int rtc_exl3_tiles_u_splitk()
 {
     if constexpr (RtcExl3Width<bits>::half) return rtc_exl3_tiles_u_half_splitk<RtcExl3Width<bits>::ka, M, T>();
     if constexpr (M >= 8) return 1;
+#if EXL3_GEMV_U_BOOST
+    if constexpr (T >= 2) return (bits <= 3) ? 3 : 2;
+    return (bits <= 3) ? 4 : (bits <= 6 ? 3 : 2);
+#else
     if constexpr (T >= 2) return (bits <= 3) ? 2 : 1;
     return (bits <= 3) ? 4 : (bits <= 6 ? 2 : 1);
+#endif
 }
 
 template <int bits>
 RTC_INLINE constexpr int rtc_exl3_tiles_u_single()
 {
     if constexpr (RtcExl3Width<bits>::half) return 4;
+#if EXL3_GEMV_U_BOOST
+    return (bits <= 6) ? 4 : 2;
+#else
     return (bits <= 3) ? 4 : (bits == 4 ? 2 : (bits <= 6 ? 4 : 1));
+#endif
 }
 
 // =============================================================================

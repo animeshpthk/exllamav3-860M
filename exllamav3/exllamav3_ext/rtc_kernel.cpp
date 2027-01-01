@@ -7,6 +7,8 @@
 #include "gpu_guard.h"
 #include <c10/util/Exception.h>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -224,6 +226,45 @@ void RTCKernel::launch_py(std::tuple<int, int, int> grid, py::sequence args, int
            ma.ptrs.empty() ? nullptr : ma.ptrs.data(), stream, shared_override);
 }
 
+#if defined(USE_ROCM)
+// gcnArchName of a device, any ":feature" suffix removed; used to scope device-specific defaults.
+static bool rtc_is_gfx1152(int device_id)
+{
+    const auto* prop = at::cuda::getDeviceProperties(device_id);
+    if (!prop) return false;
+    const char* arch = prop->gcnArchName;
+    const char* colon = std::strchr(arch, ':');
+    size_t len = colon ? (size_t)(colon - arch) : std::strlen(arch);
+    return len == 7 && std::strncmp(arch, "gfx1152", 7) == 0;
+}
+#endif
+
+// RTC kernels compile from an isolated in-memory header VFS and do not see host -D
+// flags. Default is 1 on gfx1152 (where measured) and 0 elsewhere (old behavior);
+// forward -DEXL3_GEMV_U_BOOST=0 to hipRTC for the disabled path so it sees the off
+// switch and gets distinct compile options / cache keys. EXL3_GEMV_U_BOOST=1/0 in
+// the environment or -DEXL3_GEMV_U_BOOST=1/0 at extension build time overrides the
+// arch default on any target.
+static bool rtc_gemv_u_boost_off(int device_id)
+{
+#if defined(USE_ROCM)
+    bool boost = rtc_is_gfx1152(device_id);
+#else
+    bool boost = false;
+#endif
+#if defined(EXL3_GEMV_U_BOOST)
+    boost = (EXL3_GEMV_U_BOOST != 0);
+#endif
+    const char* env = std::getenv("EXL3_GEMV_U_BOOST");
+    if (env && *env)
+    {
+        char* end = nullptr;
+        long v = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0') boost = (v != 0);
+    }
+    return !boost;
+}
+
 std::shared_ptr<RTCKernel> rtc_get_or_compile
 (
     int device_id,
@@ -249,7 +290,10 @@ std::shared_ptr<RTCKernel> rtc_get_or_compile
     {
         py::gil_scoped_acquire gil;
         py::module_ rtc_mod = py::module_::import("exllamav3.util.rtc");
-        py::bytes img = rtc_mod.attr("compile_for_cpp")(source_paths, defines, options, device_id);
+        std::vector<std::pair<std::string, std::string>> rtc_defines(defines);
+        if (rtc_gemv_u_boost_off(device_id))
+            rtc_defines.emplace_back("EXL3_GEMV_U_BOOST", "0");
+        py::bytes img = rtc_mod.attr("compile_for_cpp")(source_paths, rtc_defines, options, device_id);
         char* buf = nullptr;
         Py_ssize_t len = 0;
         TORCH_CHECK(PyBytes_AsStringAndSize(img.ptr(), &buf, &len) == 0, "rtc_get_or_compile: invalid bytes returned");
