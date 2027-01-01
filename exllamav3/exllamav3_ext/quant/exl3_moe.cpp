@@ -233,7 +233,10 @@ int exl3_moe_max_concurrency(int device)
         const RTCKernel* k = get_moe_kernel_rtc(device, 4, 4, 4, 2, 16, 256, true, false, moe_pipe_smem(256));
         bps = moe_blocks_per_sm(k, moe_pipe_smem(256));
     }
-    return MIN(num_sms * bps / moe_group_width(), MOE_MAX_GROUPS);
+    // Small GPUs (e.g. 4 WGPs at 1 block/SM with group width 8) can divide to 0, which would
+    // allocate zero-size temp buffers; floor concurrency at 1 and clamp the launch group width
+    // to the co-resident slots on the launch path below.
+    return MAX(1, MIN(num_sms * bps / moe_group_width(), MOE_MAX_GROUPS));
 #else
     return num_sms / MOE_SMS_PER_EXPERT;
 #endif
@@ -431,10 +434,13 @@ void exl3_moe
             else bps = it->second;
         }
         const int slots = num_sms * bps;
+        // Spinning group_barrier requires the whole grid to be co-resident; if the default
+        // group width does not fit (small GPU or reduced occupancy), clamp it to the slots.
+        const int width = MIN(moe_group_width(), MAX(1, slots));
         int l_num_groups = MIN((int) concurrency, MOE_MAX_GROUPS);
-        l_num_groups = MIN(l_num_groups, slots / moe_group_width());
+        l_num_groups = MIN(l_num_groups, MAX(1, slots / width));
         TORCH_CHECK(l_num_groups >= 1, "exl3_moe: no co-resident expert group fits the device");
-        int l_group_size = moe_group_width();
+        int l_group_size = width;
         if (n_act > 0)
         {
             l_num_groups = MIN(l_num_groups, n_act);

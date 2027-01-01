@@ -7,6 +7,8 @@
 #include "gpu_guard.h"
 #include <c10/util/Exception.h>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -224,6 +226,52 @@ void RTCKernel::launch_py(std::tuple<int, int, int> grid, py::sequence args, int
            ma.ptrs.empty() ? nullptr : ma.ptrs.data(), stream, shared_override);
 }
 
+#if defined(USE_ROCM)
+// gcnArchName of a device, any ":feature" suffix removed; used to scope device-specific defaults.
+static bool rtc_is_gfx1152(int device_id)
+{
+    const auto* prop = at::cuda::getDeviceProperties(device_id);
+    if (!prop) return false;
+    const char* arch = prop->gcnArchName;
+    const char* colon = std::strchr(arch, ':');
+    size_t len = colon ? (size_t)(colon - arch) : std::strlen(arch);
+    return len == 7 && std::strncmp(arch, "gfx1152", 7) == 0;
+}
+
+// MoE-pipe waves-per-EU relief for gfx1152 (8-CU APU): WPE=8 forces <=128 VGPR/wave and
+// spills 77-118 VGPR + 312-396 B private in the pipelined MoE mainloop. Other architectures
+// keep the upstream default of 8. Default 4 on gfx1152, 8 elsewhere (clamped to 1..8);
+// EXL3_MOE_PIPE_WPE=<n> at runtime or -DEXL3_MOE_PIPE_WPE=<n> at extension build time
+// overrides the arch default on any target; off switch is 8. The header default is also 8,
+// so WPE=8 omits the RTC define and keeps compile options / RTC cache keys
+// identical to the old build. Values 1..7 forward -DRTC_EXL3_MOE_PIPE_WPE=<n>
+// to hipRTC for sources using rtc_kernels/exl3_moe.cuh, giving distinct RTC
+// cache keys per value. Only the launch-bounds attribute changes; arithmetic
+// order and numerics are unchanged.
+static int rtc_moe_pipe_wpe(int device_id)
+{
+    int wpe = rtc_is_gfx1152(device_id) ? 4 : 8;
+#if defined(EXL3_MOE_PIPE_WPE)
+    wpe = EXL3_MOE_PIPE_WPE;
+#endif
+    const char* env = std::getenv("EXL3_MOE_PIPE_WPE");
+    if (env && *env)
+    {
+        char* end = nullptr;
+        long v = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0') wpe = (int) v;
+    }
+    return wpe < 1 ? 1 : (wpe > 8 ? 8 : wpe);
+}
+
+static bool rtc_uses_moe_kernel(const std::vector<std::string>& source_paths)
+{
+    for (const auto& p : source_paths)
+        if (p == "rtc_kernels/exl3_moe.cuh") return true;
+    return false;
+}
+#endif
+
 std::shared_ptr<RTCKernel> rtc_get_or_compile
 (
     int device_id,
@@ -236,7 +284,13 @@ std::shared_ptr<RTCKernel> rtc_get_or_compile
     int shared_bytes
 )
 {
-    const std::string full_key = std::to_string(device_id) + ":" + cache_key;
+#if defined(USE_ROCM)
+    const int moe_wpe = rtc_uses_moe_kernel(source_paths) ? rtc_moe_pipe_wpe(device_id) : 8;
+#else
+    const int moe_wpe = 8;
+#endif
+    const std::string full_key = std::to_string(device_id) + ":" + cache_key +
+        (moe_wpe != 8 ? (":wpe" + std::to_string(moe_wpe)) : "");
     {
         std::shared_lock<std::shared_mutex> lock(g_rtc_cache_mu);
         auto it = g_rtc_cache.find(full_key);
@@ -249,7 +303,10 @@ std::shared_ptr<RTCKernel> rtc_get_or_compile
     {
         py::gil_scoped_acquire gil;
         py::module_ rtc_mod = py::module_::import("exllamav3.util.rtc");
-        py::bytes img = rtc_mod.attr("compile_for_cpp")(source_paths, defines, options, device_id);
+        std::vector<std::pair<std::string, std::string>> rtc_defines(defines);
+        if (moe_wpe != 8)
+            rtc_defines.emplace_back("RTC_EXL3_MOE_PIPE_WPE", std::to_string(moe_wpe));
+        py::bytes img = rtc_mod.attr("compile_for_cpp")(source_paths, rtc_defines, options, device_id);
         char* buf = nullptr;
         Py_ssize_t len = 0;
         TORCH_CHECK(PyBytes_AsStringAndSize(img.ptr(), &buf, &len) == 0, "rtc_get_or_compile: invalid bytes returned");

@@ -563,6 +563,22 @@ Dense layers and single-expert MoE calls follow `EXL3_INT8_PREFILL` instead.
 Fewest rows an expert batch needs before it takes the `EXL3_ROCM_MOE_INT8` mainloop; smaller
 batches stay on the FP16 mainloop.
 
+### `EXL3_MOE_PIPE_WPE` (ROCm; default: `4` on gfx1152, `8` elsewhere)
+
+Waves per EU used as the launch-bounds attribute for the hipRTC-compiled pipelined MoE kernel
+(`rtc_kernels/exl3_moe.cuh`). On gfx1152 (RDNA3.5, 8 CU) WPE=8 forces <=128 VGPR/wave and spills
+77-118 VGPR plus 312-396 B private in the mainloop; WPE=4 eliminates those spills at 207-232 VGPR
+and 4 waves/SIMD instead of 8, giving +5.93% clock-normalized PP4096 at depth 0 and +2.44% at
+16384 tokens (4 order-reversed pairs each; decode neutral). Values are clamped to `[1, 8]`.
+Other architectures keep the upstream default of `8`; set `4` there to opt in. Explicit
+`EXL3_MOE_PIPE_WPE=<n>` at runtime or `-DEXL3_MOE_PIPE_WPE=<n>` at extension build time overrides
+the arch default on any target (`=8` restores the original launch bounds). Values other than 8
+forward `-DRTC_EXL3_MOE_PIPE_WPE=<n>` to hipRTC for `rtc_kernels/exl3_moe.cuh` and append
+`:wpe<n>` to the RTC cache key; `8` omits the define and keeps the original cache keys and
+HSACOs. Only the launch-bounds attribute changes, not the arithmetic order; hipRTC codegen at
+WPE=4 is not bit-exact with WPE=8 (192-position prefill KLD mean 1.068e-3, top-1 192/192;
+24-step teacher-forced decode KLD mean 1.440e-3, top-1 24/24; greedy digest identical).
+
 ### `EXL3_DEBUG_AUTOTUNE` (default: unset)
 
 Print every GEMM autotune candidate (shape, LDS, blocks per WGP before and after the clamp, grid)
