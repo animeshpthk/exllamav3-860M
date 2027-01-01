@@ -138,6 +138,18 @@ Native `sm_80+` CUDA tensor-core path for non-TP `GatedResidual` mixes in the `R
 without the per-call transpose used by `gr_mix_triton`. Set to `0` to fall back to the Triton path
 for A/B testing.
 
+### `EXL3_HC_GATE_KCONTIG` (default: `1`)
+
+Prefill-sized `GatedResidual` mixes on Triton/ROCm unpack `upx_h` to a K-contiguous `up_t`
+`(H, D, RANK)` in a single view copy and pass `K_CONTIG=1` to `_gr_gate_4stream_kernel`. That makes
+the gate kernel's B operand K-contiguous, removing the old reshape temporary and the narrow 16-bit
+LDS lowering (`s_waitcnt` 98 → 38, `ds_load_u16` 128 → 0, `ds_load_b128` 12 → 28 in static gfx1152
+Triton 3.8.0 disassembly; shared 4096 B unchanged). Outputs are bit-exact (greedy digest and
+prefill/decode logits KLD 0), with ~+2.7% clock-normalized PP4096 measured on gfx1152 (decode
+neutral); this is a source-side workaround for an upstream Triton codegen defect in `_gr_gate_4stream_kernel`
+(`264e9a2a`). Set to `0` to restore the old coalesced `(H, RANK, D)` `up_t` layout and gate kernel
+path. Python-only toggle (no `.so` rebuild).
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:
