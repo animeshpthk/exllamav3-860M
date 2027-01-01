@@ -563,6 +563,23 @@ Dense layers and single-expert MoE calls follow `EXL3_INT8_PREFILL` instead.
 Fewest rows an expert batch needs before it takes the `EXL3_ROCM_MOE_INT8` mainloop; smaller
 batches stay on the FP16 mainloop.
 
+### `EXL3_MOE_SAFE_GROUP` (default: `1`)
+
+Clamp fused-MoE group width, co-resident concurrency and launch grid to the available slots so the
+spinning `group_barrier` cannot deadlock and small devices (e.g. 4-WGP RDNA3.5 APUs, where
+`num_sms * bps / MOE_SMS_PER_EXPERT` can be 0) never get zero-size scratch buffers. `EXL3_ROCM_MOE_GROUP`
+is parsed strictly and clamped to `[1, MOE_MAX_SMS_PER_EXPERT=32]`, concurrency has a floor of 1, and
+clamp notices print at most once per site (silent on the default path). Set to `0` to restore the old
+unclamped behavior for A/B testing. Group width sizes persistent buffers, so set it before loading the model.
+
+### `EXL3_ROCM_MOE_DEC_GROUP` (default: `-1` auto), `EXL3_ROCM_MOE_GROUP` (default: `8` on ROCm)
+
+`EXL3_ROCM_MOE_DEC_GROUP` controls decode slot grouping in the RDNA fused MoE decode kernel: `-1`
+auto (group at batch size >= 4, or >= 2 when slots/experts >= 0.25), `0` off, `1` on.
+`EXL3_ROCM_MOE_GROUP` is the prefill expert group width (blocks per expert) and no longer flips
+decode grouping for values >= 2; its legacy `"0"` / `"1"` values are still honored for decode
+grouping for backwards compatibility.
+
 ### `EXL3_DEBUG_AUTOTUNE` (default: unset)
 
 Print every GEMM autotune candidate (shape, LDS, blocks per WGP before and after the clamp, grid)
