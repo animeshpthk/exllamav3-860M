@@ -11,7 +11,8 @@
 // built from the library's tuned configs plus local tuning, then the library's own
 // rule -- exact (M,N,K) hit, else the entries with the closest K, then the closest (M,N)
 // by squared distance. The chosen entry's route flags decide whether the call runs here
-// or on hipBLAS for its output dtype. Tables: gfx1151 (library + local tuning), gfx1100/gfx1101
+// or on hipBLAS for its output dtype. Tables: gfx1151 (library + local tuning; gfx1152 shares
+// its kernel bodies and table), gfx1100/gfx1101
 // (library only: fp32 output, m >= 512). Anything else (gfx1200/1201, gfx1150, ...) has no
 // table and stays on hipBLAS.
 // =============================================================================

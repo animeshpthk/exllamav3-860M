@@ -8,7 +8,7 @@
 //
 // Routed only when all of these hold (anything else falls back, never errors):
 //   - EXL3_ROCM_WMMA_GEMM != 0 (default 1); for fp16 output also EXL3_ROCM_WMMA_GEMM_F16 != 0
-//   - the device's gcnArchName has a table (gfx1151; gfx1100/gfx1101 via gfx1100's)
+//   - the device's gcnArchName has a table (gfx1151, gfx1152 via gfx1151's; gfx1100/gfx1101 via gfx1100's)
 //   - the selected table entry's route flag for the output dtype is set, and m >= table->min_m.
 //     EXL3_ROCM_WMMA_GEMM=2 skips these two policy checks; EXL3_ROCM_WMMA_GEMM_CFG=<i> pins cfg i.
 //   - m >= EXL3_ROCM_WMMA_GEMM_MIN_M (default 9)
@@ -50,7 +50,7 @@ static int wmma_arch_bit(int device)
     char* colon = strchr(arch, ':');
     if (colon) *colon = 0;
     int bit = 0;
-    if (!strcmp(arch, "gfx1151")) bit = EXL3_WMMA_ARCH_GFX1151;
+    if (!strcmp(arch, "gfx1151") || !strcmp(arch, "gfx1152")) bit = EXL3_WMMA_ARCH_GFX1151;
     else if (!strcmp(arch, "gfx1100") || !strcmp(arch, "gfx1101")) bit = EXL3_WMMA_ARCH_GFX1100;
     cache[device] = bit;
     known[device] = true;
